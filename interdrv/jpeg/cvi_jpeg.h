@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#include <linux/clk.h>
 #include <linux/fs.h>
 #include <linux/types.h>
 #include <linux/list.h>
@@ -88,6 +89,8 @@ struct cvi_jpu_device {
 	struct clk *clk_vc_src2;
 	struct clk *clk_cfg_reg_vc;
 
+	struct clk_bulk_data persistent_clks[5];
+
 	jpudrv_buffer_t jpu_instance_pool;
 	struct jpudrv_buffer_t video_memory;
 	struct jpu_mm_struct jmem;
@@ -104,7 +107,7 @@ struct cvi_jpu_device {
 };
 
 struct jpu_ops {
-	void	(*clk_get)(struct cvi_jpu_device *jdev);
+	int	(*clk_get)(struct cvi_jpu_device *jdev);
 	void	(*clk_put)(struct cvi_jpu_device *jdev);
 	void	(*clk_enable)(struct cvi_jpu_device *jdev);
 	void	(*clk_disable)(struct cvi_jpu_device *jdev);

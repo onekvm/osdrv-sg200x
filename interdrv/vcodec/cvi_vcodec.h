@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#include <linux/clk.h>
 #include <linux/fs.h>
 #include <linux/types.h>
 
@@ -90,6 +91,9 @@ struct cvi_vpu_device {
 	struct clk *clk_vc_src2;
 	struct clk *clk_cfg_reg_vc;
 
+	/* ASIC clocks stay prepared until devres tears down the device. */
+	struct clk_bulk_data persistent_clks[7];
+
 	struct cvi_vcodec_context *pvctx;
 
 	const struct vpu_pltfm_data *pdata;
@@ -97,7 +101,7 @@ struct cvi_vpu_device {
 };
 
 struct vpu_ops {
-	void	(*clk_get)(struct cvi_vpu_device *vdev);
+	int	(*clk_get)(struct cvi_vpu_device *vdev);
 	void	(*clk_put)(struct cvi_vpu_device *vdev);
 	void	(*clk_enable)(struct cvi_vpu_device *vdev, int mask);
 	void	(*clk_disable)(struct cvi_vpu_device *vdev, int mask);

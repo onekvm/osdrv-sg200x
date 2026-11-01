@@ -11,15 +11,14 @@
 #include "cvi_jpeg.h"
 #include "jpeg_common.h"
 
-static void jpu_cfg_clk_enable(struct cvi_jpu_device *jdev);
-static void jpu_cfg_clk_disable(struct cvi_jpu_device *jdev);
+static int jpu_cfg_clk_get(struct cvi_jpu_device *jdev);
 // static void jpu_fpga_init(struct cvi_jpu_device *jdev);
 
 const struct jpu_ops asic_jpu_ops = {
-	.clk_get = jpu_clk_get,
-	.clk_put = jpu_clk_put,
-	.clk_enable = jpu_cfg_clk_enable,
-	.clk_disable = jpu_cfg_clk_disable,
+	.clk_get = jpu_cfg_clk_get,
+	.clk_put = NULL,
+	.clk_enable = NULL,
+	.clk_disable = NULL,
 	.config_pll = NULL,
 };
 #if 0
@@ -61,34 +60,37 @@ const struct of_device_id cvi_jpu_match_table[] = {
 
 MODULE_DEVICE_TABLE(of, cvi_jpu_match_table);
 
-static void jpu_cfg_clk_enable(struct cvi_jpu_device *jdev)
+/* Match VPU's always-on policy, with independent CCF ownership. */
+static void jpu_cfg_clk_release(void *data)
 {
-	WARN_ON(!jdev->clk_jpeg);
-	WARN_ON(!jdev->clk_apb_jpeg);
-	WARN_ON(!jdev->clk_vc_src0);
-	WARN_ON(!jdev->clk_cfg_reg_vc);
-	WARN_ON(!jdev->clk_axi_video_codec);
+	struct cvi_jpu_device *jdev = data;
 
-	clk_prepare_enable(jdev->clk_jpeg);
-	clk_prepare_enable(jdev->clk_apb_jpeg);
-
-	clk_prepare_enable(jdev->clk_vc_src0);
-	clk_prepare_enable(jdev->clk_cfg_reg_vc);
-	clk_prepare_enable(jdev->clk_axi_video_codec);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(jdev->persistent_clks),
+				   jdev->persistent_clks);
 }
 
-static void jpu_cfg_clk_disable(struct cvi_jpu_device *jdev)
+static int jpu_cfg_clk_get(struct cvi_jpu_device *jdev)
 {
-	if (jpu_mask & JPU_MASK_DISABLE_CLK_GATING)
-		return;
-#if 0
-	clk_disable_unprepare(jdev->clk_jpeg);
-	clk_disable_unprepare(jdev->clk_apb_jpeg);
+	static const char * const names[] = {
+		"clk_vc_src0", "clk_cfg_reg_vc", "clk_axi_video_codec",
+		"clk_jpeg", "clk_apb_jpeg",
+	};
+	int i, ret;
 
-	clk_disable_unprepare(jdev->clk_vc_src0);
-	clk_disable_unprepare(jdev->clk_cfg_reg_vc);
-	clk_disable_unprepare(jdev->clk_axi_video_codec);
-#endif
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		jdev->persistent_clks[i].id = names[i];
+
+	ret = devm_clk_bulk_get(jdev->dev, ARRAY_SIZE(jdev->persistent_clks),
+				jdev->persistent_clks);
+	if (ret)
+		return dev_err_probe(jdev->dev, ret, "failed to get JPEG clocks\n");
+
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(jdev->persistent_clks),
+				     jdev->persistent_clks);
+	if (ret)
+		return dev_err_probe(jdev->dev, ret, "failed to enable JPEG clocks\n");
+
+	return devm_add_action_or_reset(jdev->dev, jpu_cfg_clk_release, jdev);
 }
 #if 0
 static void jpu_fpga_init(struct cvi_jpu_device *jdev)

@@ -1250,14 +1250,17 @@ static int vpu_probe(struct platform_device *pdev)
 	if (vdev->pdata->quirks & VCODEC_QUIRK_SUPPORT_REMAP_DDR)
 		cviConfigDDR(vdev);
 
+	if (vdev->pdata->ops && vdev->pdata->ops->clk_get) {
+		err = vdev->pdata->ops->clk_get(vdev);
+		if (err)
+			goto ERROR_PROBE_DEVICE;
+	}
+
 	err = cvi_vcodec_register_cdev(vdev);
 	if (err < 0) {
 		VCODEC_DBG_ERR("cvi_vcodec_register_cdev\n");
 		goto ERROR_PROBE_DEVICE;
 	}
-
-	if (vdev->pdata->ops && vdev->pdata->ops->clk_get)
-		vdev->pdata->ops->clk_get(vdev);
 
 	err = cviCfgIrq(pdev);
 	if (err) {
