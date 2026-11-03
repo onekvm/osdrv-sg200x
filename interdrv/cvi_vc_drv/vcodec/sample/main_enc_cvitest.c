@@ -3018,6 +3018,11 @@ static int cviVEncStartSb(stTestEncoder *pTestEnc)
 }
 
 
+/* User space must check this before submitting a packed HEVC source. */
+static bool hevc_packed_source = true;
+module_param(hevc_packed_source, bool, 0444);
+MODULE_PARM_DESC(hevc_packed_source, "HEVC packed UYVY/YUYV source support");
+
 int cviVEncEncOnePic(void *handle, cviEncOnePicCfg *pPicCfg, int s32MilliSec)
 {
 	int ret = 0;
@@ -3081,6 +3086,19 @@ int cviVEncEncOnePic(void *handle, cviEncOnePicCfg *pPicCfg, int s32MilliSec)
 	pTestEnc->srcFrameStride = pPicCfg->stride;
 	pEncOP->cbcrInterleave = pPicCfg->cbcrInterleave;
 	pEncOP->nv21 = pPicCfg->nv21;
+	if (pEncOP->bitstreamFormat == STD_HEVC) {
+		EncOpenParam *op = &pCodecInst->CodecInfo->encInfo.openParam;
+		int packed = pPicCfg->packedFormat == 2 ? PACKED_UYVY :
+			pPicCfg->packedFormat == 1 ? PACKED_YUYV : NOT_PACKED;
+
+		/* Program both directions: a later NV21 frame must not inherit the
+		 * packed input layout when user space falls back to VPSS. */
+		pEncOP->packedFormat = op->packedFormat = packed;
+		pEncOP->srcFormat = op->srcFormat = packed == PACKED_UYVY ?
+			FORMAT_UYVY : packed == PACKED_YUYV ? FORMAT_YUYV : FORMAT_420;
+		op->cbcrInterleave = pPicCfg->cbcrInterleave;
+		op->nv21 = pPicCfg->nv21;
+	}
 	pEncOP->picMotionLevel = pPicCfg->picMotionLevel;
 	pEncOP->picDciLv = pPicCfg->picDciLv;
 	pEncOP->picMotionMap = pPicCfg->picMotionMap;

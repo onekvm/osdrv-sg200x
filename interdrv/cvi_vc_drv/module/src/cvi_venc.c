@@ -2447,10 +2447,19 @@ CVI_S32 CVI_VENC_SendFrame(VENC_CHN VeChn, const VIDEO_FRAME_INFO_S *pstFrame,
 	} else {
 		if (pChnVars->u32FirstPixelFormat !=
 		    pstFrame->stVFrame.enPixelFormat) {
-			if (pChnHandle->pChnAttr->stVencAttr.enType ==
-				    PT_H264 ||
-			    pChnHandle->pChnAttr->stVencAttr.enType ==
-				    PT_H265) {
+            const PIXEL_FORMAT_E previous = pChnVars->u32FirstPixelFormat;
+            const PIXEL_FORMAT_E next = pstFrame->stVFrame.enPixelFormat;
+            /* The HEVC per-picture path programs both packed 422 and NV21.
+             * A drained manual stream may yield to a bound VPSS consumer. */
+            const bool hevc_source_switch =
+                pChnHandle->pChnAttr->stVencAttr.enType == PT_H265 &&
+                (previous == PIXEL_FORMAT_NV21 || previous == PIXEL_FORMAT_UYVY ||
+                 previous == PIXEL_FORMAT_YUYV) &&
+                (next == PIXEL_FORMAT_NV21 || next == PIXEL_FORMAT_UYVY ||
+                 next == PIXEL_FORMAT_YUYV);
+            if ((pChnHandle->pChnAttr->stVencAttr.enType == PT_H264 ||
+                 pChnHandle->pChnAttr->stVencAttr.enType == PT_H265) &&
+                !hevc_source_switch) {
 				CVI_VENC_ERR("Input enPixelFormat change\n");
 				return CVI_ERR_VENC_ILLEGAL_PARAM;
 			}

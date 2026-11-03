@@ -165,6 +165,8 @@ typedef struct _cviEncOnePicCfg_ {
 	unsigned char *picMotionMap;
 	int picMotionMapSize;
 	CVI_U64 u64Pts;
+	/* Per-picture HEVC source layout: 0 = 420, 1 = YUYV, 2 = UYVY. */
+	int packedFormat;
 } cviEncOnePicCfg;
 
 typedef struct _cviDispFrameCfg_ {
