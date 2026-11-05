@@ -55,7 +55,10 @@ static CVI_S32 _sys_ion_alloc_nofd(CVI_U64 *addr_p, void **addr_v, CVI_U32 u32Le
 	void *vmap_addr = NULL;
 	struct mem_mapping mem_info;
 
-	ionbuf = cvi_ion_alloc_nofd(ION_HEAP_TYPE_CARVEOUT, u32Len, is_cached);
+	/* Same heap preference as _sys_ion_alloc(). */
+	ionbuf = cvi_ion_alloc_nofd(ION_HEAP_TYPE_CUSTOM, u32Len, is_cached);
+	if (IS_ERR(ionbuf))
+		ionbuf = cvi_ion_alloc_nofd(ION_HEAP_TYPE_CARVEOUT, u32Len, is_cached);
 	if (IS_ERR(ionbuf)) {
 		pr_err("ion allocated len=0x%x failed\n", u32Len);
 		return -ENOMEM;
@@ -124,7 +127,12 @@ static CVI_S32 _sys_ion_alloc(CVI_S32 *p_fd, CVI_U64 *addr_p, void **addr_v, CVI
 	void *vmap_addr = NULL;
 	struct mem_mapping mem_info;
 
-	dmabuf_fd = cvi_ion_alloc(ION_HEAP_TYPE_CARVEOUT, u32Len, is_cached);
+	/* Prefer the retained reusable-CMA pool (onekvm_lazy_dma.ko registers
+	 * the only ION_HEAP_TYPE_CUSTOM heap); keep the vendor carveout as the
+	 * fallback for device trees or images without it. */
+	dmabuf_fd = cvi_ion_alloc(ION_HEAP_TYPE_CUSTOM, u32Len, is_cached);
+	if (dmabuf_fd < 0)
+		dmabuf_fd = cvi_ion_alloc(ION_HEAP_TYPE_CARVEOUT, u32Len, is_cached);
 	if (dmabuf_fd < 0) {
 		pr_err("ion allocated len=0x%x failed\n", u32Len);
 		return -ENOMEM;
