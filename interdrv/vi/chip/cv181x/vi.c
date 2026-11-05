@@ -4695,6 +4695,54 @@ int vi_create_thread(struct cvi_vi_dev *vdev, enum E_VI_TH th_id)
 	return rc;
 }
 
+/*
+ * Clear per-stream bookkeeping before an in-process re-enable.
+ *
+ * vi_stop_streaming() leaves isp_streamoff set and keeps frame/trigger
+ * counters from the previous stream.  Only the first open of /dev/vi
+ * (_vi_sw_init) or vi_resume() used to clear them, so DisableChn followed
+ * by EnableChn delivered the directly triggered first frame and then
+ * refused every later trigger.  Configuration (pipe cfg, enabled devices,
+ * sensor info) is intentionally kept.
+ */
+void vi_reset_stream_state(struct cvi_vi_dev *vdev)
+{
+	struct isp_ctx *ctx = &vdev->ctx;
+	u8 i = 0, j = 0;
+
+	vdev->postraw_proc_num		= 0;
+	ctx->is_pre_trig_first		= false;
+	ctx->is_post_trig_first		= false;
+
+	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
+		for (j = 0; j < ISP_BE_CHN_MAX; j++) {
+			vdev->pre_be_frm_num[i][j]	= 0;
+			vdev->isp_triggered[i][j]	= false;
+		}
+		vdev->preraw_first_frm[i]		= true;
+		vdev->postraw_frame_number[i]		= 0;
+		vdev->drop_frame_number[i]		= 0;
+		vdev->dump_frame_number[i]		= 0;
+		vdev->isp_int_flag[i]			= false;
+		vdev->isp_err_times[i]			= 0;
+
+		for (j = 0; j < ISP_FE_CHN_MAX; j++) {
+			vdev->pre_fe_sof_cnt[i][j]	= 0;
+			vdev->pre_fe_frm_num[i][j]	= 0;
+			vdev->pre_fe_trig_cnt[i][j]	= 0;
+			atomic_set(&vdev->pre_fe_state[i][j], ISP_PRERAW_IDLE);
+		}
+	}
+
+	atomic_set(&vdev->pre_be_state[ISP_BE_CH0], ISP_PRERAW_IDLE);
+	atomic_set(&vdev->pre_be_state[ISP_BE_CH1], ISP_PRERAW_IDLE);
+	atomic_set(&vdev->postraw_state, ISP_POSTRAW_IDLE);
+	atomic_set(&vdev->isp_err_handle_flag, 0);
+	atomic_set(&vdev->ol_sc_frm_done, 1);
+	atomic_set(&vdev->ctx.is_post_done, 0);
+	atomic_set(&vdev->isp_streamoff, 0);
+}
+
 static void _vi_sw_init(struct cvi_vi_dev *vdev)
 {
 	struct isp_ctx *ctx = &vdev->ctx;
@@ -5037,6 +5085,7 @@ void _vi_sdk_release(struct cvi_vi_dev *vdev)
 
 	for (i = 0; i < VI_MAX_DEV_NUM; i++)
 		gViCtx->isDevEnable[i] = false;
+	gViCtx->total_dev_num = 0;
 }
 
 static void _vi_release_op(struct cvi_vi_dev *vdev)

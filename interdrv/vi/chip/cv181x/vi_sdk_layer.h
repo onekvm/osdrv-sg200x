@@ -27,6 +27,7 @@ int vi_create_thread(struct cvi_vi_dev *vdev, enum E_VI_TH th_id);
 void vi_destory_thread(struct cvi_vi_dev *vdev, enum E_VI_TH th_id);
 int vi_start_streaming(struct cvi_vi_dev *vdev);
 int vi_stop_streaming(struct cvi_vi_dev *vdev);
+void vi_reset_stream_state(struct cvi_vi_dev *vdev);
 void cvi_isp_buf_queue_wrap(struct cvi_vi_dev *vdev, struct cvi_isp_buf *b);
 int vi_mac_clk_ctrl(struct cvi_vi_dev *vdev, u8 mac_num, u8 enable);
 int usr_pic_timer_init(struct cvi_vi_dev *vdev);

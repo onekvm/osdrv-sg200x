@@ -263,6 +263,16 @@ CVI_S32 vi_set_dev_attr(VI_DEV ViDev, const VI_DEV_ATTR_S *pstDevAttr)
 	return CVI_SUCCESS;
 }
 
+static void vi_update_dev_num(void)
+{
+	u8 i = 0;
+
+	gViCtx->total_dev_num = 0;
+	for (i = 0; i < VI_MAX_DEV_NUM; i++)
+		if (gViCtx->isDevEnable[i])
+			gViCtx->total_dev_num++;
+}
+
 CVI_S32 vi_enable_dev(VI_DEV ViDev)
 {
 	struct isp_ctx *ctx = &gvdev->ctx;
@@ -299,10 +309,13 @@ CVI_S32 vi_enable_dev(VI_DEV ViDev)
 	if (ctx->isp_pipe_cfg[ViDev].is_mux) {
 		gViCtx->isDevEnable[ViDev + ISP_PRERAW_MAX] = true;
 		ctx->isp_pipe_enable[ViDev + ISP_PRERAW_MAX] = true;
-		gViCtx->total_dev_num++;
 	}
 
-	gViCtx->total_dev_num++;
+	/* Count enabled devices instead of incrementing per call.  DisableChn
+	 * keeps the count (DisableDev is a no-op), and userspace EnableChn only
+	 * issues its ioctl when the count matches, so a re-enable after
+	 * DisableChn must not see zero, and a later EnableDev must not double it. */
+	vi_update_dev_num();
 #ifndef FPGA_PORTING
 	vi_mac_clk_ctrl(gvdev, (u8)ViDev, true);
 #endif
@@ -490,6 +503,9 @@ CVI_S32 vi_enable_chn(VI_CHN ViChn)
 	enum cvi_isp_raw raw_num = ISP_PRERAW_A;
 	u8 create_thread = false;
 
+	if (!atomic_read(&gvdev->isp_streamon))
+		vi_reset_stream_state(gvdev);
+
 	for (i = 0; i < gViCtx->total_chn_num; i++) {
 		CVI_U8 num_buffers = 0;
 		MMF_CHN_S chn = {.enModId = CVI_ID_VI, .s32DevId = 0, .s32ChnId = i};
@@ -608,8 +624,9 @@ CVI_S32 vi_disable_chn(VI_CHN ViChn)
 				base_mod_jobs_exit(chn, CHN_TYPE_OUT);
 			}
 
+			/* SetChnAttr adds channels back.  Devices stay enabled until
+			 * release, so keep total_dev_num for the next EnableChn. */
 			gViCtx->total_chn_num = 0;
-			gViCtx->total_dev_num = 0;
 		}
 	}
 
