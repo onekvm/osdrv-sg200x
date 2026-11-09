@@ -450,6 +450,8 @@ void isp_raw_dump_init(void)
 }
 void isp_raw_dump_deinit(void)
 {
-	raw_dump_wq_handler(&g_raw_dump_work.worker);
 	cancel_work_sync(&g_raw_dump_work.worker);
+	/* The stream's producers have stopped. Finish any queued release only
+	 * after the asynchronous worker can no longer run alongside this drain. */
+	raw_dump_wq_handler(&g_raw_dump_work.worker);
 }

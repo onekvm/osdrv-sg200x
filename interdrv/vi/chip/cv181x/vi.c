@@ -3111,8 +3111,6 @@ int vi_start_streaming(struct cvi_vi_dev *vdev)
 		isp_streaming(ctx, true, raw_num);
 	}
 
-	isp_raw_dump_init();
-
 	return rc;
 }
 
@@ -4897,6 +4895,11 @@ static void _vi_sw_init(struct cvi_vi_dev *vdev)
 	spin_lock_init(&dq_lock);
 	spin_lock_init(&event_lock);
 	spin_lock_init(&vdev->qbuf_lock);
+
+	/* SetChnAttr/VB allocation can fail before vi_start_streaming().
+	 * Last-close cleanup still drains raw dumps, so initialize their queue
+	 * and worker with the other per-open state, before any setup can fail. */
+	isp_raw_dump_init();
 
 	init_waitqueue_head(&vdev->isp_dq_wait_q);
 	init_waitqueue_head(&vdev->isp_event_wait_q);
