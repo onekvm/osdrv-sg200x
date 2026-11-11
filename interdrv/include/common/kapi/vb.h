@@ -29,6 +29,12 @@ void vb_cleanup(void);
 int32_t vb_get_config(struct cvi_vb_cfg *pstVbConfig);
 
 int32_t vb_create_pool(struct cvi_vb_pool_cfg *config);
+int32_t vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config);
+/* An external pool only kernel code may get, release or destroy blocks of. */
+int32_t vb_create_kernel_pool(struct cvi_vb_pool_ex_cfg *config);
+/* VB_IOCTL_INIT/EXIT for in-kernel users; user space exits cannot drop it. */
+int vb_kernel_get(void);
+void vb_kernel_put(void);
 int32_t vb_destroy_pool(uint32_t poolId);
 
 VB_BLK vb_physAddr2Handle(uint64_t u64PhyAddr);

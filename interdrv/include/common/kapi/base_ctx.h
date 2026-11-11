@@ -205,6 +205,8 @@ struct vb_pool {
 	char acPoolName[VB_POOL_NAME_LEN];
 	struct mutex lock;
 	struct mutex reqQ_lock;
+	/* Created by an in-kernel user; VB ioctls from user space must not touch it. */
+	CVI_BOOL bKernelOwned;
 };
 
 struct snap_s {

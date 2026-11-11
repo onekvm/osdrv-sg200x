@@ -173,7 +173,9 @@ static void _vb_cleanup(void)
 			pstPool = &vbPool[i];
 			mutex_lock(&pstPool->lock);
 			FIFO_EXIT(&pstPool->freeList);
-			sys_ion_free(pstPool->memBase);
+			/* External pools describe memory owned by their creator. */
+			if (!pstPool->bIsExternal)
+				sys_ion_free(pstPool->memBase);
 			mutex_unlock(&pstPool->lock);
 			mutex_destroy(&pstPool->lock);
 			// free reqQ
@@ -236,6 +238,7 @@ static CVI_S32 _vb_create_pool(struct cvi_vb_pool_cfg *config, bool isComm)
 	vbPool[poolId].remap_mode = config->remap_mode;
 	vbPool[poolId].bIsCommPool = isComm;
 	vbPool[poolId].bIsExternal = CVI_FALSE;
+	vbPool[poolId].bKernelOwned = CVI_FALSE;
 	vbPool[poolId].u32FreeBlkCnt = config->blk_cnt;
 	vbPool[poolId].u32MinFreeBlkCnt = vbPool[poolId].u32FreeBlkCnt;
 	if (strlen(config->pool_name) != 0)
@@ -263,7 +266,7 @@ static CVI_S32 _vb_create_pool(struct cvi_vb_pool_cfg *config, bool isComm)
 	return 0;
 }
 
-static CVI_S32 _vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
+static CVI_S32 _vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config, bool kernel)
 {
 	struct vb_s *p;
 	CVI_S32 i;
@@ -282,9 +285,11 @@ static CVI_S32 _vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
 	vbPool[poolId].remap_mode = 0;
 	vbPool[poolId].bIsCommPool = CVI_FALSE;
 	vbPool[poolId].bIsExternal = CVI_TRUE;
+	vbPool[poolId].bKernelOwned = kernel;
 	vbPool[poolId].u32FreeBlkCnt = config->blk_cnt;
 	vbPool[poolId].u32MinFreeBlkCnt = vbPool[poolId].u32FreeBlkCnt;
-	strncpy(vbPool[poolId].acPoolName, "vbpoolex", sizeof(vbPool[poolId].acPoolName));
+	strncpy(vbPool[poolId].acPoolName, kernel ? "kernel" : "vbpoolex",
+		sizeof(vbPool[poolId].acPoolName));
 	vbPool[poolId].acPoolName[VB_POOL_NAME_LEN - 1] = '\0';
 
 	FIFO_INIT(&vbPool[poolId].freeList, vbPool[poolId].blk_cnt);
@@ -349,7 +354,14 @@ static CVI_S32 _vb_destroy_pool(VB_POOL poolId)
 	return 0;
 }
 
-static CVI_S32 _vb_init(void)
+/*
+ * References taken by in-kernel users (the V4L2 nodes), protected by g_lock.
+ * User space drains VB with repeated VB_IOCTL_EXIT calls; those stop at these
+ * references so a running kernel user keeps its pools.
+ */
+static unsigned int vb_kernel_refs;
+
+static CVI_S32 _vb_init(bool kernel)
 {
 	CVI_U32 i;
 	CVI_S32 ret;
@@ -377,6 +389,8 @@ static CVI_S32 _vb_init(void)
 		CVI_TRACE_BASE(CVI_BASE_DBG_INFO, " -\n");
 	}
 	atomic_add(1, &ref_count);
+	if (kernel)
+		vb_kernel_refs++;
 	mutex_unlock(&g_lock);
 	return 0;
 
@@ -393,13 +407,21 @@ VB_INIT_FAIL:
 	return ret;
 }
 
-static CVI_S32 _vb_exit(void)
+static CVI_S32 _vb_exit(bool kernel)
 {
 	int i;
 
 	mutex_lock(&g_lock);
 	if (atomic_read(&ref_count) == 0) {
 		CVI_TRACE_BASE(CVI_BASE_DBG_INFO, "vb has already exited\n");
+		mutex_unlock(&g_lock);
+		return 0;
+	}
+	if (kernel) {
+		if (vb_kernel_refs)
+			vb_kernel_refs--;
+	} else if (atomic_read(&ref_count) <= vb_kernel_refs) {
+		CVI_TRACE_BASE(CVI_BASE_DBG_INFO, "vb is held by kernel users\n");
 		mutex_unlock(&g_lock);
 		return 0;
 	}
@@ -539,6 +561,18 @@ CVI_S32 vb_get_pool_info(struct vb_pool **pool_info)
 	return 0;
 }
 
+int vb_kernel_get(void)
+{
+	return _vb_init(true);
+}
+EXPORT_SYMBOL_GPL(vb_kernel_get);
+
+void vb_kernel_put(void)
+{
+	_vb_exit(true);
+}
+EXPORT_SYMBOL_GPL(vb_kernel_put);
+
 void vb_cleanup(void)
 {
 	mutex_lock(&g_lock);
@@ -549,6 +583,7 @@ void vb_cleanup(void)
 	}
 	_vb_cleanup();
 	atomic_set(&ref_count, 0);
+	vb_kernel_refs = 0;
 	mutex_unlock(&g_lock);
 	CVI_TRACE_BASE(CVI_BASE_DBG_INFO, "done\n");
 }
@@ -606,7 +641,7 @@ CVI_S32 vb_create_pool(struct cvi_vb_pool_cfg *config)
 }
 EXPORT_SYMBOL_GPL(vb_create_pool);
 
-CVI_S32 vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
+static CVI_S32 vb_create_ex_pool_owned(struct cvi_vb_pool_ex_cfg *config, bool kernel)
 {
 	CVI_U32 i;
 	CVI_S32 ret;
@@ -634,7 +669,7 @@ CVI_S32 vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
 	}
 
 	config->pool_id = i;
-	ret = _vb_create_ex_pool(config);
+	ret = _vb_create_ex_pool(config, kernel);
 	if (ret) {
 		CVI_TRACE_BASE(CVI_BASE_DBG_ERR, "_vb_create_ex_pool fail, ret(%d)\n", ret);
 		mutex_unlock(&poolLock);
@@ -643,7 +678,36 @@ CVI_S32 vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
 	mutex_unlock(&poolLock);
 	return 0;
 }
+
+CVI_S32 vb_create_ex_pool(struct cvi_vb_pool_ex_cfg *config)
+{
+	return vb_create_ex_pool_owned(config, false);
+}
 EXPORT_SYMBOL_GPL(vb_create_ex_pool);
+
+CVI_S32 vb_create_kernel_pool(struct cvi_vb_pool_ex_cfg *config)
+{
+	return vb_create_ex_pool_owned(config, true);
+}
+EXPORT_SYMBOL_GPL(vb_create_kernel_pool);
+
+/*
+ * Kernel pools hold V4L2 buffers that VI and the V4L2 node reference.  A user
+ * space VB_ReleaseBlock (cvi_mpi's stale pool reclaim releases every busy
+ * block) would return a block VI is still writing to the free list.
+ */
+static bool vb_pool_kernel_owned(VB_POOL poolId)
+{
+	return vbPool && poolId < vb_max_pools && isPoolInited(poolId) &&
+	       vbPool[poolId].bKernelOwned;
+}
+
+static bool vb_blk_kernel_owned(VB_BLK blk)
+{
+	struct vb_s *vb = (struct vb_s *)blk;
+
+	return vb && vb->magic == CVI_VB_MAGIC && vb_pool_kernel_owned(vb->vb_pool);
+}
 
 CVI_S32 vb_destroy_pool(VB_POOL poolId)
 {
@@ -1020,11 +1084,11 @@ long vb_ctrl(struct vb_ext_control *p)
 	}
 
 	case VB_IOCTL_INIT:
-		ret = _vb_init();
+		ret = _vb_init(false);
 		break;
 
 	case VB_IOCTL_EXIT:
-		ret = _vb_exit();
+		ret = _vb_exit(false);
 		break;
 
 	case VB_IOCTL_CREATE_POOL: {
@@ -1072,6 +1136,10 @@ long vb_ctrl(struct vb_ext_control *p)
 	case VB_IOCTL_DESTROY_POOL: {
 
 		ctrl_cfg.pool = (VB_POOL)p->value;
+		if (vb_pool_kernel_owned(ctrl_cfg.pool)) {
+			ret = -EPERM;
+			break;
+		}
 		ret = vb_destroy_pool(ctrl_cfg.pool);
 		break;
 	}
@@ -1086,6 +1154,10 @@ long vb_ctrl(struct vb_ext_control *p)
 			break;
 		}
 
+		if (vb_pool_kernel_owned(ctrl_cfg.vb_blk_cfg.pool_id)) {
+			ret = -EPERM;
+			break;
+		}
 		block = vb_get_block_with_id(ctrl_cfg.vb_blk_cfg.pool_id, ctrl_cfg.vb_blk_cfg.blk_size, CVI_ID_USER);
 		if (block == VB_INVALID_HANDLE)
 			ret = -ENOMEM;
@@ -1102,6 +1174,11 @@ long vb_ctrl(struct vb_ext_control *p)
 	case VB_IOCTL_RELEASE_BLOCK: {
 		ctrl_cfg.blk = (VB_BLK)p->value64;
 
+		if (vb_blk_kernel_owned(ctrl_cfg.blk)) {
+			CVI_TRACE_BASE(CVI_BASE_DBG_ERR, "block of kernel pool can't be released by user\n");
+			ret = -EPERM;
+			break;
+		}
 		ret = vb_release_block(ctrl_cfg.blk);
 		break;
 	}
