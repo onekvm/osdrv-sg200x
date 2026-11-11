@@ -120,12 +120,14 @@ int vi_sdk_qbuf(MMF_CHN_S chn)
 	rc = vb_qbuf(chn, CHN_TYPE_OUT, blk);
 	if (rc != 0) {
 		vi_pr(VI_ERR, "vb_qbuf failed\n");
+		vb_release_block(blk);
 		return rc;
 	}
 
 	rc = _vi_sdk_drv_qbuf(&((struct vb_s *)blk)->buf, chn.s32ChnId);
 	if (rc != 0) {
 		vi_pr(VI_ERR, "_vi_sdk_drv_qbuf failed\n");
+		vb_release_block(blk);
 		return rc;
 	}
 
@@ -621,6 +623,13 @@ CVI_S32 vi_disable_chn(VI_CHN ViChn)
 			for (j = 0; j < gViCtx->total_chn_num; j++) {
 				MMF_CHN_S chn = {.enModId = CVI_ID_VI, .s32DevId = 0, .s32ChnId = j};
 
+				/* A starved channel left a VB request whose callback
+				 * queues into these jobs.  Releasing the workq below
+				 * would run it under jobs->lock and deadlock.  The
+				 * event thread that adds requests has exited. */
+				if (gViCtx->chnAttr[j].u32BindVbPool != VB_INVALID_POOLID)
+					vb_cancel_block(chn, gViCtx->blk_size[j],
+							gViCtx->chnAttr[j].u32BindVbPool);
 				base_mod_jobs_exit(chn, CHN_TYPE_OUT);
 			}
 
@@ -1183,6 +1192,12 @@ CVI_S32 vi_detach_vb_pool(VI_PIPE ViPipe, VI_CHN ViChn)
 	vi_pr(VI_DBG, "Chn(%d) detach VbPool\n", ViChn);
 
 	return CVI_SUCCESS;
+}
+
+/* In-kernel callers (the V4L2 node) use the SDK layer without an ioctl. */
+void vi_sdk_bind_dev(struct cvi_vi_dev *vdev)
+{
+	gvdev = vdev;
 }
 
 /*****************************************************************************

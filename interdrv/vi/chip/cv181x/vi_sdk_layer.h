@@ -48,6 +48,9 @@ CVI_S32 vi_create_pipe(VI_PIPE ViPipe, VI_PIPE_ATTR_S *pstPipeAttr);
 CVI_S32 vi_start_pipe(VI_PIPE ViPipe);
 CVI_S32 vi_set_chn_attr(VI_PIPE ViPipe, VI_CHN ViChn, VI_CHN_ATTR_S *pstChnAttr);
 CVI_S32 vi_enable_chn(VI_CHN ViChn);
+CVI_S32 vi_attach_vb_pool(VI_PIPE ViPipe, VI_CHN ViChn, VB_POOL VbPool);
+CVI_S32 vi_detach_vb_pool(VI_PIPE ViPipe, VI_CHN ViChn);
+void vi_sdk_bind_dev(struct cvi_vi_dev *vdev);
 #ifdef __cplusplus
 }
 #endif

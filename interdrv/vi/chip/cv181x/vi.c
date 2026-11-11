@@ -1,4 +1,5 @@
 #include <vi.h>
+#include <vi_v4l2.h>
 #include <linux/cvi_base_ctx.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/of_gpio.h>
@@ -2181,10 +2182,15 @@ int usr_pic_timer_init(struct cvi_vi_dev *vdev)
 	return 0;
 }
 
+/* SOF events are drained by the ISP library through VI_IOCTL_DQEVENT.  The
+ * V4L2 node runs without that library, so keep only the newest events. */
+#define VI_EVENT_Q_MAX	32
+static unsigned int event_q_len;
+
 void vi_event_queue(struct cvi_vi_dev *vdev, const u32 type, const u32 frm_num)
 {
 	unsigned long flags;
-	struct vi_event_k *ev_k;
+	struct vi_event_k *ev_k, *old = NULL;
 #if (KERNEL_VERSION(5, 10, 0) <= LINUX_VERSION_CODE)
 	struct timespec64 ts;
 #endif
@@ -2212,8 +2218,14 @@ void vi_event_queue(struct cvi_vi_dev *vdev, const u32 type, const u32 frm_num)
 	ev_k->ev.timestamp = ktime_to_timeval(ktime_get());
 #endif
 	list_add_tail(&ev_k->list, &event_q.list);
+	if (++event_q_len > VI_EVENT_Q_MAX) {
+		old = list_first_entry(&event_q.list, struct vi_event_k, list);
+		list_del_init(&old->list);
+		event_q_len--;
+	}
 	spin_unlock_irqrestore(&event_lock, flags);
 
+	kfree(old);
 	wake_up(&vdev->isp_event_wait_q);
 }
 
@@ -3203,6 +3215,7 @@ int vi_stop_streaming(struct cvi_vi_dev *vdev)
 		list_del_init(&ev_k->list);
 		kfree(ev_k);
 	}
+	event_q_len = 0;
 	spin_unlock_irqrestore(&event_lock, flags);
 
 	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
@@ -4868,6 +4881,7 @@ static void _vi_sw_init(struct cvi_vi_dev *vdev)
 	INIT_LIST_HEAD(&pre_raw_num_q.list);
 	INIT_LIST_HEAD(&dqbuf_q.list);
 	INIT_LIST_HEAD(&event_q.list);
+	event_q_len = 0;
 
 	INIT_LIST_HEAD(&pre_be_in_q.rdy_queue);
 	INIT_LIST_HEAD(&pre_be_out_q.rdy_queue);
@@ -6030,6 +6044,7 @@ static long _vi_g_ctrl(struct cvi_vi_dev *vdev, struct vi_ext_control *p)
 			ev_u.frame_sequence	= ev_k->ev.frame_sequence;
 			ev_u.timestamp		= ev_k->ev.timestamp;
 			list_del_init(&ev_k->list);
+			event_q_len--;
 			kfree(ev_k);
 		}
 		spin_unlock_irqrestore(&event_lock, flags);
@@ -6157,23 +6172,44 @@ static long _vi_g_ctrl(struct cvi_vi_dev *vdev, struct vi_ext_control *p)
 	return rc;
 }
 
+/*
+ * cmdq buffers allocated for the V4L2 node.  sys_ion_alloc() installs a
+ * dma-buf fd in the calling process and sys_ion_free() closes it in the
+ * current one; the node frees on close, possibly while that process exits
+ * (no fd table any more), so it uses the fd-less ION calls.
+ */
+static bool vi_cmdq_nofd[ISP_PRERAW_VIRT_MAX];
+static bool vi_v4l2_owner;
+
 int vi_get_ion_buf(struct cvi_vi_dev *vdev)
 {
 	int ret = CVI_SUCCESS;
 	uint8_t i = 0;
 	struct isp_ctx *ctx = &vdev->ctx;
+	bool nofd = vi_v4l2_owner;
 
 	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
 		if (!ctx->isp_pipe_enable[i])
 			continue;
 
-		ret = sys_ion_alloc(&ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr,
-			&ctx->isp_pipe_cfg[i].cmdq_buf.vir_addr, "vi_cmdq_buf", VI_CMDQ_BUF_SIZE, true);
+		if (nofd)
+			ret = sys_ion_alloc_nofd(&ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr,
+				&ctx->isp_pipe_cfg[i].cmdq_buf.vir_addr, "vi_cmdq_buf",
+				VI_CMDQ_BUF_SIZE, true);
+		else
+			ret = sys_ion_alloc(&ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr,
+				&ctx->isp_pipe_cfg[i].cmdq_buf.vir_addr, "vi_cmdq_buf",
+				VI_CMDQ_BUF_SIZE, true);
 		if (ret) {
 			vi_pr(VI_ERR, "base_ion_alloc fail! ret(%d)\n", ret);
+			if (nofd) {
+				vi_free_ion_buf(vdev);
+				return ret;
+			}
 			sys_ion_free(isp_mempool.base);
 			return ret;
 		}
+		vi_cmdq_nofd[i] = nofd;
 		ctx->isp_pipe_cfg[i].cmdq_buf.buf_size = VI_CMDQ_BUF_SIZE;
 	}
 
@@ -6187,8 +6223,15 @@ int vi_free_ion_buf(struct cvi_vi_dev *dev)
 	struct isp_ctx *ctx = &dev->ctx;
 
 	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
-		if (ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr)
-			sys_ion_free(ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr);
+		if (ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr) {
+			if (vi_cmdq_nofd[i])
+				sys_ion_free_nofd(ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr);
+			else
+				sys_ion_free(ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr);
+		}
+		vi_cmdq_nofd[i] = false;
+		ctx->isp_pipe_cfg[i].cmdq_buf.phy_addr = 0;
+		ctx->isp_pipe_cfg[i].cmdq_buf.vir_addr = NULL;
 	}
 
 	return ret;
@@ -6221,14 +6264,16 @@ long vi_ioctl(struct file *file, u_int cmd, u_long arg)
 	return ret;
 }
 
-int vi_open(struct inode *inode, struct file *file)
+/*
+ * VI is owned either by character device users (cvi_mpi) or by one V4L2
+ * capture stream, never both: the two drive the same channel state.
+ * dev_open_cnt counts all users; the first powers VI up, the last tears the
+ * SDK state down and gates the clocks.
+ */
+static DEFINE_MUTEX(vi_user_lock);
+static unsigned int vi_cdev_users;
+static void _vi_user_get(struct cvi_vi_dev *vdev)
 {
-	int ret = 0;
-	struct cvi_vi_dev *vdev;
-
-	vdev = container_of(inode->i_cdev, struct cvi_vi_dev, cdev);
-	file->private_data = vdev;
-
 	if (!atomic_read(&dev_open_cnt)) {
 #ifndef FPGA_PORTING
 		_vi_clk_ctrl(vdev, true);
@@ -6241,29 +6286,80 @@ int vi_open(struct inode *inode, struct file *file)
 	}
 
 	atomic_inc(&dev_open_cnt);
+}
 
-	return ret;
+static void _vi_user_put(struct cvi_vi_dev *vdev)
+{
+	if (atomic_dec_return(&dev_open_cnt))
+		return;
+
+	_vi_sdk_release(vdev);
+
+	_vi_release_op(vdev);
+
+	vi_pr(VI_INFO, "-\n");
+}
+
+int vi_open(struct inode *inode, struct file *file)
+{
+	struct cvi_vi_dev *vdev;
+
+	vdev = container_of(inode->i_cdev, struct cvi_vi_dev, cdev);
+	file->private_data = vdev;
+
+	mutex_lock(&vi_user_lock);
+	if (vi_v4l2_owner) {
+		mutex_unlock(&vi_user_lock);
+		return -EBUSY;
+	}
+	vi_cdev_users++;
+	_vi_user_get(vdev);
+	mutex_unlock(&vi_user_lock);
+
+	return 0;
 }
 
 int vi_release(struct inode *inode, struct file *file)
 {
-	int ret = 0;
+	struct cvi_vi_dev *vdev;
 
-	atomic_dec(&dev_open_cnt);
+	vdev = container_of(inode->i_cdev, struct cvi_vi_dev, cdev);
 
-	if (!atomic_read(&dev_open_cnt)) {
-		struct cvi_vi_dev *vdev;
+	mutex_lock(&vi_user_lock);
+	vi_cdev_users--;
+	_vi_user_put(vdev);
+	mutex_unlock(&vi_user_lock);
 
-		vdev = container_of(inode->i_cdev, struct cvi_vi_dev, cdev);
+	return 0;
+}
 
-		_vi_sdk_release(vdev);
-
-		_vi_release_op(vdev);
-
-		vi_pr(VI_INFO, "-\n");
+int vi_v4l2_acquire(struct cvi_vi_dev *vdev)
+{
+	mutex_lock(&vi_user_lock);
+	if (vi_cdev_users || vi_v4l2_owner) {
+		mutex_unlock(&vi_user_lock);
+		return -EBUSY;
 	}
+	vi_v4l2_owner = true;
+	_vi_user_get(vdev);
+	mutex_unlock(&vi_user_lock);
 
-	return ret;
+	return 0;
+}
+
+void vi_v4l2_release(struct cvi_vi_dev *vdev)
+{
+	mutex_lock(&vi_user_lock);
+	if (vi_v4l2_owner) {
+		vi_v4l2_owner = false;
+		_vi_user_put(vdev);
+	}
+	mutex_unlock(&vi_user_lock);
+}
+
+int vi_cif_ctrl(u32 cmd, void *arg)
+{
+	return _vi_call_cb(E_MODULE_CIF, cmd, arg);
 }
 
 int vi_mmap(struct file *file, struct vm_area_struct *vma)
@@ -6728,6 +6824,8 @@ static int _vi_event_handler_thread(void * arg)
 				goto QBUF;
 			}
 // VB_DONE:
+			if (vi_v4l2_frame_done(vb))
+				goto QBUF;
 			vb_done_handler(chn, CHN_TYPE_OUT, blk);
 QBUF:
 			// get another vb for next frame
@@ -8778,6 +8876,10 @@ int vi_create_instance(struct platform_device *pdev)
 		goto err;
 	}
 
+	/* The character device keeps working without the V4L2 node. */
+	if (vi_v4l2_register(vdev))
+		vi_pr(VI_ERR, "Failed to register V4L2 capture node\n");
+
 err:
 	return ret;
 }
@@ -8792,6 +8894,8 @@ int vi_destroy_instance(struct platform_device *pdev)
 		vi_pr(VI_ERR, "invalid data\n");
 		return -EINVAL;
 	}
+
+	vi_v4l2_unregister();
 
 	_vi_destroy_proc(vdev);
 

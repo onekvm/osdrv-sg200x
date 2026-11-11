@@ -196,7 +196,8 @@ static const struct dma_buf_ops ovb_dmabuf_ops = {
 static void *ovb_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long size)
 {
 	struct vb2_queue *q = vb->vb2_queue;
-	bool cached = q->dma_attrs & OVB_ATTR_CACHED;
+	/* REQBUFS with V4L2_MEMORY_FLAG_NON_COHERENT also asks for cached memory. */
+	bool cached = (q->dma_attrs & OVB_ATTR_CACHED) || q->non_coherent_mem;
 	struct ovb_buf *buf;
 	char *name;
 

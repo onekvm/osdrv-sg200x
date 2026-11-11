@@ -18,3 +18,7 @@ soph_vi-objs += chip/$(CVIARCH_L)/proc/vi_proc.o
 soph_vi-objs += chip/$(CVIARCH_L)/proc/vi_dbg_proc.o
 soph_vi-objs += chip/$(CVIARCH_L)/proc/vi_isp_proc.o
 
+ifneq ($(filter y m,$(CONFIG_VIDEOBUF2_V4L2)),)
+soph_vi-objs += chip/$(CVIARCH_L)/vi_v4l2.o
+ccflags-y += -DCVI_VI_V4L2
+endif
