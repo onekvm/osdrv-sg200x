@@ -399,6 +399,7 @@ struct _isp_cfg {
 	uint32_t		is_offline_preraw	: 1;
 	uint32_t		is_yuv_bypass_path	: 1;
 	uint32_t		is_422_to_420		: 1;
+	uint32_t		is_420_nv12		: 1;	/* OneKVM: 422to420 writes NV12 */
 	uint32_t		is_hdr_on		: 1;
 	uint32_t		is_hdr_detail_en	: 1;
 	uint32_t		is_fbc_on		: 1;
@@ -712,6 +713,8 @@ void isp_runtime_hdr_patgen(struct isp_ctx *ctx, const enum cvi_isp_raw raw_num,
 void ispblk_csibdg_yuv_bypass_config(struct isp_ctx *ctx, const enum cvi_isp_raw raw_num);
 u32 ispblk_dma_yuv_bypass_config(struct isp_ctx *ctx, uint32_t dmaid, uint64_t buf_addr,
 					const enum cvi_isp_raw raw_num);
+void ispblk_dma_yuv420_config(struct isp_ctx *ctx, uint32_t dmaid, uint64_t buf_addr,
+			      const enum cvi_isp_raw raw_num, bool chroma);
 
 /****************************************************************************
  *	Slice buffer Control

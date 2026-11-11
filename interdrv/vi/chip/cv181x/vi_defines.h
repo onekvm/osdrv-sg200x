@@ -99,6 +99,12 @@ struct cvi_vi_dev {
 	struct completion		tpu_done[ISP_PRERAW_VIRT_MAX];
 	wait_queue_head_t		ai_isp_wait_q[ISP_PRERAW_VIRT_MAX];
 	struct vi_thread_attr		vi_th[E_VI_TH_MAX];
+	/*
+	 * OneKVM soph-vi: PIXEL_FORMAT_NV21/NV12 asks the single YUV bypass
+	 * source to write 4:2:0; 0 keeps packed 4:2:2.  cvi_mpi never sets it:
+	 * its VI channel says NV21 by default yet expects packed data.
+	 */
+	u32				yuv420_fmt;
 };
 
 #ifdef __cplusplus

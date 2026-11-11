@@ -2,10 +2,12 @@
 /*
  * V4L2 capture node for the SG200x VI YUV bypass path.
  *
- * "soph-vi" captures packed UYVY from MIPI-rx (CIF) and the VI YUV bypass
- * DMA, the path the LT6911 HDMI bridge feeds.  The bridge (timing, EDID, I2C)
- * stays in user space, which sets the active size with S_FMT before
- * STREAMON.  STREAMON programs CIF and the VI device, pipe and channel
+ * "soph-vi" captures from MIPI-rx (CIF) through the VI YUV bypass DMA, the
+ * path the LT6911 HDMI bridge feeds: packed UYVY as received, or NV21/NV12
+ * that the CSI bridge converts from 4:2:2 while writing (two DMA channels,
+ * chroma averaged over line pairs), which the encoders take without VPSS.
+ * The bridge (timing, EDID, I2C) stays in user space, which sets the active
+ * size with S_FMT before STREAMON.  STREAMON programs CIF and the VI device, pipe and channel
  * through the in-kernel SDK layer; no vendor user-space library is involved.
  *
  * Buffers are vb2 ION buffers (onekvm_vb2_ion.h).  STREAMON wraps all of
@@ -89,15 +91,39 @@ static struct svi_dev *svi_dev;
 
 /* ---- formats ------------------------------------------------------------ */
 
-/* The bypass DMA advances by a 16-byte aligned packed line. */
+static const u32 svi_formats[] = { V4L2_PIX_FMT_UYVY, V4L2_PIX_FMT_NV21, V4L2_PIX_FMT_NV12 };
+
+static bool svi_semiplanar(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_NV21 || fourcc == V4L2_PIX_FMT_NV12;
+}
+
+static PIXEL_FORMAT_E svi_pixel_format(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_NV21 ? PIXEL_FORMAT_NV21 :
+	       fourcc == V4L2_PIX_FMT_NV12 ? PIXEL_FORMAT_NV12 : PIXEL_FORMAT_UYVY;
+}
+
+/*
+ * UYVY: the bypass DMA advances by a 16-byte aligned packed line.
+ * NV21/NV12: VI's own frame layout (base_get_frame_info, 64-byte aligned
+ * lines, chroma right after the luma plane), which the DMA is set up to write.
+ */
 static void svi_fill_fmt(struct v4l2_pix_format *f)
 {
 	f->width = clamp_t(u32, ALIGN(f->width, 2), SVI_MIN_W, SVI_MAX_W);
 	f->height = clamp_t(u32, f->height, SVI_MIN_H, SVI_MAX_H);
-	f->pixelformat = V4L2_PIX_FMT_UYVY;
+	if (!svi_semiplanar(f->pixelformat))
+		f->pixelformat = V4L2_PIX_FMT_UYVY;
 	f->field = V4L2_FIELD_NONE;
-	f->bytesperline = ALIGN(f->width * 2, 16);
-	f->sizeimage = f->bytesperline * f->height;
+	if (svi_semiplanar(f->pixelformat)) {
+		f->height = ALIGN(f->height, 2);
+		f->bytesperline = ALIGN(f->width, 64);
+		f->sizeimage = f->bytesperline * f->height * 3 / 2;
+	} else {
+		f->bytesperline = ALIGN(f->width * 2, 16);
+		f->sizeimage = f->bytesperline * f->height;
+	}
 	f->colorspace = V4L2_COLORSPACE_REC709;
 	f->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	f->quantization = V4L2_QUANTIZATION_DEFAULT;
@@ -175,7 +201,7 @@ static int svi_setup_vi(struct svi_dev *svi)
 	};
 	VI_CHN_ATTR_S chn = {
 		.stSize = { .u32Width = w, .u32Height = h },
-		.enPixelFormat = PIXEL_FORMAT_UYVY,
+		.enPixelFormat = svi_pixel_format(svi->fmt.pixelformat),
 		.enDynamicRange = DYNAMIC_RANGE_SDR8,
 		.enVideoFormat = VIDEO_FORMAT_LINEAR,
 		.enCompressMode = COMPRESS_MODE_NONE,
@@ -205,6 +231,8 @@ static int svi_setup_vi(struct svi_dev *svi)
 		return -EIO;
 	/* A YUV source goes VI offline to the scaler (CVI_SYS_Init's mode). */
 	svi->vi->ctx.isp_pipe_cfg[ISP_PRERAW_A].is_offline_scaler = true;
+	/* NV21/NV12: the CSI bridge converts while writing (vi.c, scene ctrl). */
+	svi->vi->yuv420_fmt = svi_semiplanar(svi->fmt.pixelformat) ? chn.enPixelFormat : 0;
 	return 0;
 }
 
@@ -300,6 +328,7 @@ static void svi_vi_teardown(struct svi_dev *svi, bool chn_on)
 		svi->pool = VB_INVALID_POOLID;
 	}
 	vb_kernel_put();
+	svi->vi->yuv420_fmt = 0;	/* cvi_mpi keeps packed output */
 	vi_v4l2_release(svi->vi);
 }
 
@@ -485,8 +514,9 @@ static int svi_start_streaming(struct vb2_queue *q, unsigned int count)
 		svi_return_all(svi, VB2_BUF_STATE_QUEUED);
 		return ret;
 	}
-	v4l2_info(&svi->v4l2, "streaming %ux%u UYVY, %u buffers\n",
-		  svi->fmt.width, svi->fmt.height, svi->nbufs);
+	v4l2_info(&svi->v4l2, "streaming %ux%u %.4s, %u buffers\n",
+		  svi->fmt.width, svi->fmt.height, (const char *)&svi->fmt.pixelformat,
+		  svi->nbufs);
 	return 0;
 }
 
@@ -518,9 +548,9 @@ static int svi_querycap(struct file *file, void *fh, struct v4l2_capability *cap
 
 static int svi_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index >= ARRAY_SIZE(svi_formats))
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_UYVY;
+	f->pixelformat = svi_formats[f->index];
 	return 0;
 }
 
@@ -551,7 +581,8 @@ static int svi_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 static int svi_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index || fs->pixel_format != V4L2_PIX_FMT_UYVY)
+	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_UYVY &&
+			  !svi_semiplanar(fs->pixel_format)))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise.min_width = SVI_MIN_W;
@@ -559,7 +590,7 @@ static int svi_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizee
 	fs->stepwise.step_width = 2;
 	fs->stepwise.min_height = SVI_MIN_H;
 	fs->stepwise.max_height = SVI_MAX_H;
-	fs->stepwise.step_height = 1;
+	fs->stepwise.step_height = svi_semiplanar(fs->pixel_format) ? 2 : 1;
 	return 0;
 }
 

@@ -2144,6 +2144,27 @@ u32 ispblk_dma_yuv_bypass_config(struct isp_ctx *ctx, uint32_t dmaid, uint64_t b
 	return len * num;
 }
 
+/*
+ * OneKVM: the CSI bridge in 422to420 mode writes luma through the channel's
+ * DMA and averaged chroma through the next one.  Program both in SW mode so
+ * the lines land at the stride of VI's NV21/NV12 frame layout
+ * (base_get_frame_info: 64-byte aligned, chroma after the luma plane).
+ */
+void ispblk_dma_yuv420_config(struct isp_ctx *ctx, uint32_t dmaid, uint64_t buf_addr,
+			      const enum cvi_isp_raw raw_num, bool chroma)
+{
+	uintptr_t dmab = ctx->phys_regs[dmaid];
+	u32 w = ctx->isp_pipe_cfg[raw_num].csibdg_width;
+	u32 h = ctx->isp_pipe_cfg[raw_num].csibdg_height;
+
+	ISP_WR_REG(dmab, REG_ISP_DMA_CTL_T, DMA_SEGLEN, VI_ALIGN(w));
+	ISP_WR_REG(dmab, REG_ISP_DMA_CTL_T, DMA_STRIDE, ALIGN(w, 64));
+	ISP_WR_REG(dmab, REG_ISP_DMA_CTL_T, DMA_SEGNUM, chroma ? h / 2 : h);
+	ispblk_dma_set_sw_mode(ctx, dmaid, true);
+	if (buf_addr)
+		ispblk_dma_setaddr(ctx, dmaid, buf_addr);
+}
+
 /****************************************************************************
  *	Slice buffer Control
  ****************************************************************************/

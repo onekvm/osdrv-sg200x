@@ -1132,6 +1132,10 @@ void _vi_dma_setup(struct isp_ctx *ictx, enum cvi_isp_raw raw_max)
 
 void _vi_dma_set_sw_mode(struct isp_ctx *ctx)
 {
+	bool yuv420_sw = !ctx->is_multi_sensor &&
+			 ctx->isp_pipe_cfg[ISP_PRERAW_A].is_yuv_bypass_path &&
+			 ctx->isp_pipe_cfg[ISP_PRERAW_A].is_422_to_420;
+
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL4, false); //be_le_rdma_ctl
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL5, false); //be_se_rdma_ctl
 	//ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL10, false); //fe0 rgbmap LE
@@ -1148,8 +1152,9 @@ void _vi_dma_set_sw_mode(struct isp_ctx *ctx)
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL23, false); //be_se_wdma_ctl
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL30, false); //lmap LE
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL31, false); //lmap SE
-	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL6, false); //fe0 csi0
-	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL7, false); //fe0 csi1
+	/* OneKVM: 422to420 on fe0 keeps the SW stride set at the first enqueue. */
+	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL6, yuv420_sw); //fe0 csi0
+	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL7, yuv420_sw); //fe0 csi1
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL8, false); //fe0 csi2/fe1 ch0
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL9, false); //fe0 csi3/fe1 ch1
 	ispblk_dma_set_sw_mode(ctx, ISP_BLK_ID_DMA_CTL12, false); //fe1 ch0
@@ -2364,10 +2369,12 @@ static void _isp_yuv_bypass_buf_enq(struct cvi_vi_dev *vdev, const enum cvi_isp_
 	if (ictx->isp_pipe_cfg[raw_num].is_422_to_420) {
 		for (i = 0; i < 2; i++) {
 			tmp_addr = b->buf.planes[i].addr;
-			if (vdev->pre_fe_frm_num[raw_num][hw_chn_num] == 0)
-				ispblk_dma_yuv_bypass_config(ictx, dmaid + i, tmp_addr, raw_num);
-			else
+			if (vdev->pre_fe_frm_num[raw_num][hw_chn_num] != 0)
 				ispblk_dma_setaddr(ictx, dmaid + i, tmp_addr);
+			else if (!ictx->is_multi_sensor)	/* OneKVM */
+				ispblk_dma_yuv420_config(ictx, dmaid + i, tmp_addr, raw_num, i);
+			else
+				ispblk_dma_yuv_bypass_config(ictx, dmaid + i, tmp_addr, raw_num);
 		}
 	} else {
 		tmp_addr = b->buf.planes[0].addr;
@@ -2426,12 +2433,21 @@ void _vi_pre_fe_ctrl_setup(enum cvi_isp_raw raw_num, struct cvi_vi_dev *vdev)
 	struct cif_yuv_swap_s swap = {0};
 
 	if (ictx->isp_pipe_cfg[raw_num].is_yuv_bypass_path) {//YUV sensor
+		swap.devno = raw_num;
 		if (ictx->isp_pipe_cfg[raw_num].is_422_to_420) {//uyvy to yuyv to 420
-			swap.devno = raw_num;
-			swap.yc_swap = 1;
-			swap.uv_swap = 1;
-			_vi_call_cb(E_MODULE_CIF, CVI_MIPI_SET_YUV_SWAP, &swap);
+			if (ictx->is_multi_sensor) {
+				swap.yc_swap = 1;
+				swap.uv_swap = 1;
+			} else {
+				/*
+				 * OneKVM single YUV source (LT6911 UYVY): 422to420
+				 * takes it unswapped; Cb/Cr order picks NV12/NV21.
+				 */
+				swap.uv_swap = ictx->isp_pipe_cfg[raw_num].is_420_nv12 ? 0 : 1;
+			}
 		}
+		/* Also clears the swap a previous 420 session left. */
+		_vi_call_cb(E_MODULE_CIF, CVI_MIPI_SET_YUV_SWAP, &swap);
 
 		ispblk_csibdg_yuv_bypass_config(ictx, raw_num);
 
@@ -2724,8 +2740,13 @@ void _vi_scene_ctrl(struct cvi_vi_dev *vdev, enum cvi_isp_raw *raw_max)
 
 		//Currently don't support single yuv sensor online to scaler or on-the-fly
 		if (ctx->isp_pipe_cfg[ISP_PRERAW_A].is_yuv_bypass_path) {
+			u32 fmt = vdev->yuv420_fmt;
+
 			ctx->isp_pipe_cfg[ISP_PRERAW_A].is_offline_scaler = true;
-			ctx->isp_pipe_cfg[ISP_PRERAW_A].is_422_to_420 = false;
+			/* OneKVM: the CSI bridge writes NV21/NV12 when soph-vi asks. */
+			ctx->isp_pipe_cfg[ISP_PRERAW_A].is_422_to_420 =
+				fmt == PIXEL_FORMAT_NV21 || fmt == PIXEL_FORMAT_NV12;
+			ctx->isp_pipe_cfg[ISP_PRERAW_A].is_420_nv12 = fmt == PIXEL_FORMAT_NV12;
 			ctx->is_slice_buf_on = false;
 		}
 
