@@ -30,6 +30,7 @@
 #include "vip_sc.h"
 #include "cvi_vip_vpss_proc.h"
 #include "sys.h"
+#include "vpss_v4l2.h"
 
 /*******************************************************
  *  MACRO definition
@@ -118,6 +119,10 @@ static PROC_AMP_CTRL_S procamp_ctrls[PROC_AMP_MAX] = {
 VI_VPSS_MODE_S stVIVPSSMode;
 VPSS_MODE_S stVPSSMode;
 static bool fb_on_vpss;
+
+/* Groups the V4L2 node owns; see vpss_create_kernel_grp(). */
+static DECLARE_BITMAP(vpss_kernel_grps, VPSS_MAX_GRP_NUM);
+static DEFINE_MUTEX(vpss_kernel_grp_lock);
 
 static inline CVI_S32 CHECK_VPSS_GRP_CREATED(VPSS_GRP grp)
 {
@@ -1068,7 +1073,10 @@ static void release_buffers(VPSS_GRP VpssGrp, struct cvi_vpss_ctx *ctx)
 			continue;
 
 		chn.s32ChnId = VpssChn;
-		vb_cancel_block(chn, ctx->stChnCfgs[VpssChn].blk_size, ctx->stChnCfgs[VpssChn].VbPool);
+		/* Kernel groups get their output blocks queued, never from a pool. */
+		if (!vpss_grp_kernel_owned(VpssGrp))
+			vb_cancel_block(chn, ctx->stChnCfgs[VpssChn].blk_size,
+					ctx->stChnCfgs[VpssChn].VbPool);
 		while (!base_mod_jobs_workq_empty(chn, CHN_TYPE_OUT)) {
 			_vb_dqbuf(chn, CHN_TYPE_OUT, &blk);
 			if (blk != VB_INVALID_HANDLE)
@@ -2951,6 +2959,7 @@ static CVI_VOID vpss_handle_frame_done(struct vpss_handler_ctx *ctx)
 	CVI_U32 duration = 0, HwDuration = 0;
 	struct timespec64 time;
 	struct vb_s *vb;
+	bool v4l2_ok = true;
 
 	CVI_TRACE_VPSS(CVI_DBG_INFO, "ctx[%d] grp(%d) eof\n", ctx->u8VpssDev, workingGrp);
 
@@ -2959,6 +2968,7 @@ static CVI_VOID vpss_handle_frame_done(struct vpss_handler_ctx *ctx)
 	vb_dqbuf(chn, CHN_TYPE_IN, &blk);
 	if (blk == VB_INVALID_HANDLE) {
 		CVI_TRACE_VPSS(CVI_DBG_ERR, "Mod(%d) can't get vb-blk.\n", chn.enModId);
+		v4l2_ok = false;
 	} else {
 		vb_done_handler(chn, CHN_TYPE_IN, blk);
 	}
@@ -2989,6 +2999,7 @@ static CVI_VOID vpss_handle_frame_done(struct vpss_handler_ctx *ctx)
 		if (blk == VB_INVALID_HANDLE) {
 			CVI_TRACE_VPSS(CVI_DBG_ERR, "Mod(%d) can't get vb-blk.\n"
 				     , chn.enModId);
+			v4l2_ok = false;
 			continue;
 		}
 
@@ -2996,6 +3007,7 @@ static CVI_VOID vpss_handle_frame_done(struct vpss_handler_ctx *ctx)
 		if (vb->buf.flags == 1) {
 			CVI_TRACE_VPSS(CVI_DBG_INFO, "Grp(%d) Chn(%d) drop frame.\n", workingGrp, VpssChn);
 			vb_release_block(blk);
+			v4l2_ok = false;
 			continue;
 		}
 
@@ -3006,6 +3018,9 @@ static CVI_VOID vpss_handle_frame_done(struct vpss_handler_ctx *ctx)
 		CVI_TRACE_VPSS(CVI_DBG_NOTICE, "grp(%d) chn(%d) end\n", workingGrp, VpssChn);
 		_update_vpss_chn_proc(workingGrp, VpssChn);
 	} while (++VpssChn < vpss_ctx->chnNum);
+
+	if (vpss_grp_kernel_owned(workingGrp))
+		vpss_v4l2_job_done(workingGrp, v4l2_ok);
 
 	// Remove img's mask if all sc handled
 	if (!(workingMask & ~(BIT(7))))
@@ -3470,6 +3485,50 @@ CVI_S32 vpss_destroy_grp(VPSS_GRP VpssGrp)
 	CVI_TRACE_VPSS(CVI_DBG_INFO, "Grp(%d)\n", VpssGrp);
 
 	return CVI_SUCCESS;
+}
+
+bool vpss_grp_kernel_owned(int grp)
+{
+	return grp >= 0 && grp < VPSS_MAX_GRP_NUM && test_bit(grp, vpss_kernel_grps);
+}
+
+int vpss_create_kernel_grp(const VPSS_GRP_ATTR_S *attr)
+{
+	int grp, ret = -EBUSY;
+
+	mutex_lock(&vpss_kernel_grp_lock);
+	for (grp = VPSS_MAX_GRP_NUM - 1; grp >= 0; grp--) {
+		if (vpssCtx[grp])
+			continue;
+		/* Owned before it exists: cvi_mpi never sees it unprotected. */
+		set_bit(grp, vpss_kernel_grps);
+		if (vpss_create_grp(grp, attr) == CVI_SUCCESS) {
+			ret = grp;
+			break;
+		}
+		clear_bit(grp, vpss_kernel_grps);
+		if (!vpssCtx[grp]) {
+			ret = -EINVAL;
+			break;
+		}
+	}
+	mutex_unlock(&vpss_kernel_grp_lock);
+	return ret;
+}
+
+void vpss_destroy_kernel_grp(int grp)
+{
+	VPSS_CHN chn;
+
+	if (!vpss_grp_kernel_owned(grp))
+		return;
+	vpss_stop_grp(grp);
+	if (vpssCtx[grp])
+		for (chn = 0; chn < vpssCtx[grp]->chnNum; chn++)
+			if (vpssCtx[grp]->stChnCfgs[chn].isEnabled)
+				vpss_disable_chn(grp, chn);
+	vpss_destroy_grp(grp);
+	clear_bit(grp, vpss_kernel_grps);
 }
 
 VPSS_GRP vpss_get_available_grp(void)
@@ -4048,8 +4107,9 @@ CVI_S32 vpss_disable_chn(VPSS_GRP VpssGrp, VPSS_CHN VpssChn)
 	}
 
 	dev_idx = vpssCtx[VpssGrp]->u8DevId;
-	vb_cancel_block(chn, vpssCtx[VpssGrp]->stChnCfgs[VpssChn].blk_size,
-		vpssCtx[VpssGrp]->stChnCfgs[VpssChn].VbPool);
+	if (!vpss_grp_kernel_owned(VpssGrp))
+		vb_cancel_block(chn, vpssCtx[VpssGrp]->stChnCfgs[VpssChn].blk_size,
+			vpssCtx[VpssGrp]->stChnCfgs[VpssChn].VbPool);
 
 	if (handler_ctx[dev_idx].online_from_isp &&
 	    _is_vc_sbm_enabled(VpssGrp, vpssCtx[VpssGrp])) {

@@ -10,6 +10,7 @@
 #include "vpss_core.h"
 #include "vpss.h"
 #include "vpss_ioctl.h"
+#include "vpss_v4l2.h"
 
 long vpss_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
@@ -54,6 +55,22 @@ long vpss_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	/* zero out any difference between the kernel/user structure size */
 	if (ksize > in_size)
 		memset(kdata + in_size, 0, ksize - in_size);
+
+	switch (cmd) {
+	case CVI_VPSS_GET_AVAIL_GROUP:
+	case CVI_VPSS_GET_AMP_CTRL:
+	case CVI_VPSS_GET_ALL_AMP:
+	case CVI_VPSS_SUSPEND:
+	case CVI_VPSS_RESUME:
+		break;
+	default:
+		/* The other commands address a group first; V4L2 groups are off limits. */
+		if (in_size >= sizeof(VPSS_GRP) && vpss_grp_kernel_owned(*(VPSS_GRP *)kdata)) {
+			ret = -EPERM;
+			goto err;
+		}
+		break;
+	}
 
 	switch (cmd) {
 	case CVI_VPSS_CREATE_GROUP:

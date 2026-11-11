@@ -33,6 +33,7 @@
 #include "vpss_rgn_ctrl.h"
 #include "cvi_vip_vpss_proc.h"
 #include "sclr_test.h"
+#include "vpss_v4l2.h"
 
 
 u32 vpss_log_lv = CVI_DBG_WARN;
@@ -1474,20 +1475,11 @@ static int _init_resources(struct platform_device *pdev)
 	return rc;
 }
 
-static int vpss_open(struct inode *inode, struct file *filep)
+int vpss_core_open(struct cvi_vip_dev *dev)
 {
-	struct cvi_vip_dev *dev =
-		container_of(filep->private_data, struct cvi_vip_dev, miscdev);
 	struct cvi_img_vdev *idev;
 	struct cvi_sc_vdev *sdev;
 	int i, j;
-
-	pr_info("vpss_open\n");
-
-	if (!dev) {
-		pr_err("Cannot find vpss private data\n");
-		return -ENODEV;
-	}
 
 	i = atomic_inc_return(&open_count);
 	if (i > 1) {
@@ -1541,11 +1533,40 @@ static int vpss_open(struct inode *inode, struct file *filep)
 	return 0;
 }
 
+void vpss_core_close(struct cvi_vip_dev *dev)
+{
+	int i = atomic_dec_return(&open_count);
+
+	if (i) {
+		pr_info("vpss_close: open %d times\n", i);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(dev->img_vdev); i++) {
+		dev->img_vdev[i].duty_ratio = 0;
+		dev->img_vdev[i].hw_duration_total = 0;
+	}
+}
+
+static int vpss_open(struct inode *inode, struct file *filep)
+{
+	struct cvi_vip_dev *dev =
+		container_of(filep->private_data, struct cvi_vip_dev, miscdev);
+
+	pr_info("vpss_open\n");
+
+	if (!dev) {
+		pr_err("Cannot find vpss private data\n");
+		return -ENODEV;
+	}
+
+	return vpss_core_open(dev);
+}
+
 static int vpss_release(struct inode *inode, struct file *filep)
 {
 	struct cvi_vip_dev *dev =
 		container_of(filep->private_data, struct cvi_vip_dev, miscdev);
-	int i;
 
 	pr_info("vpss_release\n");
 
@@ -1554,17 +1575,7 @@ static int vpss_release(struct inode *inode, struct file *filep)
 		return -ENODEV;
 	}
 
-	i = atomic_dec_return(&open_count);
-	if (i) {
-		pr_info("vpss_close: open %d times\n", i);
-		return 0;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(dev->img_vdev); i++) {
-		dev->img_vdev[i].duty_ratio = 0;
-		dev->img_vdev[i].hw_duration_total = 0;
-	}
-
+	vpss_core_close(dev);
 	return 0;
 }
 
@@ -1688,6 +1699,7 @@ static int cvi_vpss_probe(struct platform_device *pdev)
 	}
 
 	vpss_init(dev);
+	vpss_v4l2_register(&pdev->dev, dev);
 
 	CVI_TRACE_VPSS(CVI_DBG_INFO, "done with rc(%d).\n", rc);
 	return rc;
@@ -1717,6 +1729,8 @@ static int cvi_vpss_remove(struct platform_device *pdev)
 		dev_err(&pdev->dev, "invalid param");
 		return -EINVAL;
 	}
+
+	vpss_v4l2_unregister();
 
 	/* scaler rm cb */
 	if (vpss_core_rm_cb()) {

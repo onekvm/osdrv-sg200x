@@ -7,6 +7,10 @@ soph_vpss-objs += common/reg.o
 soph_vpss-objs += common/vpss.o
 soph_vpss-objs += common/vpss_rgn_ctrl.o
 soph_vpss-objs += common/vpss_ioctl.o
+ifneq ($(filter y m,$(CONFIG_V4L2_MEM2MEM_DEV)),)
+soph_vpss-objs += common/vpss_v4l2.o
+ccflags-y += -DCVI_VPSS_V4L2
+endif
 
 obj-m += soph_vpss.o
 
