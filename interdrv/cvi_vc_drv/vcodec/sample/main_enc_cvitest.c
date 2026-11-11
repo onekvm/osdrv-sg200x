@@ -1802,9 +1802,15 @@ static void cviPicParamChangeCtrl(EncHandle handle, TestEncConfig *pEncConfig,
 			rateChangeCmd = TRUE;
 		}
 	} else {
-		// detect bitrate change
-		if (encParam->is_i_period &&
-		    pEncOP->bitRate != cviEncRc_GetParam(pRcInfo, E_BITRATE)) {
+		/* H.264 applies a new bitrate on the next picture, as AVBR does
+		 * every period. Waiting for the GOP start took up to a GOP
+		 * (seconds), and a forced IDR with resetGop restarts that count.
+		 * H.265 keeps the GOP start: a mid-GOP update would also hand
+		 * WAVE4 the P-frame QP range. */
+		BOOL brNow = encParam->is_i_period ||
+			     (pRcInfo->rcEnable && pEncOP->bitstreamFormat == STD_AVC);
+
+		if (brNow && pEncOP->bitRate != cviEncRc_GetParam(pRcInfo, E_BITRATE)) {
 			cviEncRc_SetParam(&handle->rcInfo, pEncOP, E_BITRATE);
 			rateChangeCmd = TRUE;
 		}
