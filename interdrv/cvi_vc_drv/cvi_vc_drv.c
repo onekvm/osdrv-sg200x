@@ -1,4 +1,6 @@
 #include <linux/cvi_base_ctx.h>
+#include <linux/bitmap.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <base_cb.h>
@@ -7,6 +9,7 @@
 #include "cvi_vc_drv.h"
 #include "cvi_vc_drv_proc.h"
 #include "cvi_vdec_v4l2.h"
+#include "cvi_venc_v4l2.h"
 #include "vcodec_cb.h"
 #include "vdi_osal.h"
 #include "cvi_h265_interface.h"
@@ -39,6 +42,32 @@ struct cvi_venc_file {
 };
 
 static struct semaphore vencSemArry[VENC_MAX_CHN_NUM];
+
+static DEFINE_MUTEX(venc_claim_lock);
+static DECLARE_BITMAP(venc_v4l2_chns, VENC_MAX_CHN_NUM);
+static unsigned int venc_cdev_users[VENC_MAX_CHN_NUM];
+
+int cvi_vc_drv_venc_claim(void)
+{
+	int chn;
+
+	mutex_lock(&venc_claim_lock);
+	for (chn = VENC_MAX_CHN_NUM - 1; chn >= 0; chn--) {
+		if (!venc_cdev_users[chn] && !test_bit(chn, venc_v4l2_chns)) {
+			set_bit(chn, venc_v4l2_chns);
+			break;
+		}
+	}
+	mutex_unlock(&venc_claim_lock);
+	return chn >= 0 ? chn : -EBUSY;
+}
+
+void cvi_vc_drv_venc_unclaim(int chn)
+{
+	mutex_lock(&venc_claim_lock);
+	clear_bit(chn, venc_v4l2_chns);
+	mutex_unlock(&venc_claim_lock);
+}
 #ifdef ENABLE_DEC
 static struct semaphore vdecSemArry[VDEC_MAX_CHN_NUM];
 #endif
@@ -94,10 +123,25 @@ static int cvi_vc_drv_open(struct inode *inode, struct file *filp)
 	/* Decoder opens use the same callback but do not own encoder scratch.
 	 * The existing per-channel ioctl semaphore serializes all users of this
 	 * file, including dup() and threads sharing the same open description. */
+	if (filp->f_op == &cvi_vc_drv_venc_fops) {
+		if (minor >= VENC_MAX_CHN_NUM)
+			return -ENODEV;
+		mutex_lock(&venc_claim_lock);
+		if (test_bit(minor, venc_v4l2_chns)) {
+			mutex_unlock(&venc_claim_lock);
+			return -EBUSY;
+		}
+		venc_cdev_users[minor]++;
+		mutex_unlock(&venc_claim_lock);
+	}
 	if (filp->f_op == &cvi_vc_drv_venc_fops && prealloc_ioctl_packs) {
 		filp->private_data = kzalloc(sizeof(struct cvi_venc_file), GFP_KERNEL);
-		if (!filp->private_data)
+		if (!filp->private_data) {
+			mutex_lock(&venc_claim_lock);
+			venc_cdev_users[minor]--;
+			mutex_unlock(&venc_claim_lock);
 			return -ENOMEM;
+		}
 	}
 
 	pr_info("open channel no. %u\n", minor);
@@ -1381,6 +1425,11 @@ static int cvi_vc_drv_release(struct inode *inode, struct file *filp)
 	unsigned int minor = iminor(inode);
 
 	/* release runs after the last file reference, including active ioctls. */
+	if (filp->f_op == &cvi_vc_drv_venc_fops) {
+		mutex_lock(&venc_claim_lock);
+		venc_cdev_users[minor]--;
+		mutex_unlock(&venc_claim_lock);
+	}
 	kfree(filp->private_data);
 	filp->private_data = NULL;
 	pr_info("close channel no. %u\n", minor);
@@ -1682,6 +1731,7 @@ static int cvi_vc_drv_probe(struct platform_device *pdev)
 		goto ERROR_PROBE_DEVICE;
 	}
 	cvi_vdec_v4l2_register(dev);
+	cvi_venc_v4l2_register(dev);
 
 	return 0;
 
@@ -1702,6 +1752,7 @@ static int cvi_vc_drv_remove(struct platform_device *pdev)
 {
 	struct cvi_vc_drv_device *vdev = platform_get_drvdata(pdev);
 
+	cvi_venc_v4l2_unregister();
 	cvi_vdec_v4l2_unregister();
 
 	if (vdev->s_venc_major > 0) {

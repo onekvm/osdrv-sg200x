@@ -85,6 +85,12 @@ soph_vc_driver-objs += board-compat.o
 ifneq ($(filter y m,$(CONFIG_VIDEO_SOPHGO_VDEC)),)
 soph_vc_driver-objs += cvi_vdec_v4l2.o
 endif
+ifneq ($(filter y m,$(CONFIG_V4L2_MEM2MEM_DEV)),)
+ifneq ($(filter y m,$(CONFIG_VIDEOBUF2_VMALLOC)),)
+soph_vc_driver-objs += cvi_venc_v4l2.o
+ccflags-y += -DCVI_VENC_V4L2
+endif
+endif
 
 ccflags-y += -I$(PWD)/../include/common/uapi/ -I$(PWD)/../include/chip/$(CVIARCH_L)/uapi/
 ccflags-y += -I$(PWD)/../include/common/kapi/
