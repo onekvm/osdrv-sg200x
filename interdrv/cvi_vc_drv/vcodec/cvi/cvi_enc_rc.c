@@ -599,6 +599,15 @@ void cviEncRc_UpdatePicInfo(stRcInfo *pRcInfo, EncOutputInfo *pEncOutInfo)
 		MAX(pRcInfo->bitrateBuffer + encPicBit - pRcInfo->picAvgBit, 0);
 	pRcInfo->isLastPicI = (pEncOutInfo->picType == PIC_TYPE_I) ||
 			      (pEncOutInfo->picType == PIC_TYPE_IDR);
+	/* A picture skipped because the bitrate buffer overflowed is a few
+	 * bytes. The RC model must not see it: it reads as spare budget, the
+	 * next coded picture gets a lower QP and overflows the buffer again.
+	 * Under a tight cap that settled at about one coded picture per second
+	 * at QP 18 instead of QP 48 at the highest rate the cap allows. Only
+	 * the buffer above, which is what decides skipping, counts it.
+	 */
+	if (pRcInfo->skipPicture && pRcInfo->bitrateSkip)
+		return;
 	// for Coda, last picture qp is updated in driver code.
 	if (pRcInfo->codec == STD_HEVC) {
 		pRcInfo->lastPicQp = pEncOutInfo->avgCtuQp;
@@ -676,6 +685,7 @@ int cviEncRc_ChkFrameSkipByBitrate(stRcInfo *pRcInfo, int isIFrame)
 {
 	int isFrameDrop = 0;
 
+	pRcInfo->bitrateSkip = 0;
 	if ((!pRcInfo->rcEnable) || (pRcInfo->contiSkipNum == 0)) {
 		return 0;
 	}
@@ -684,6 +694,7 @@ int cviEncRc_ChkFrameSkipByBitrate(stRcInfo *pRcInfo, int isIFrame)
 	    pRcInfo->frameSkipCnt < pRcInfo->contiSkipNum && !isIFrame) {
 		isFrameDrop = 1;
 		pRcInfo->frameSkipCnt++;
+		pRcInfo->bitrateSkip = 1;
 	} else {
 		isFrameDrop = 0;
 		pRcInfo->frameSkipCnt = 0;

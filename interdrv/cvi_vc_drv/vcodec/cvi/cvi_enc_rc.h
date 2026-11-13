@@ -42,6 +42,7 @@ typedef struct _stRcInfo_ {
 	int frameSkipCnt;
 	int contiSkipNum;
 	int skipPicture;
+	int bitrateSkip; // skipPicture came from the bitrate buffer check
 
 	int convergStateBufThr;
 	int ConvergenceState;
