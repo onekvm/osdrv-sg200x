@@ -123,7 +123,7 @@ struct sve_ctx {
 	bool rc_enable;
 
 	/* control values, read by the worker */
-	u32 bitrate, gop, quality;
+	u32 bitrate, gop, quality, frame_skip;
 	u32 min_qp[2], max_qp[2], i_qp[2], p_qp[2];	/* [0] H.264, [1] HEVC */
 	atomic_t force_idr, attr_dirty, param_dirty;
 };
@@ -293,6 +293,25 @@ static void sve_rc_attr(struct sve_ctx *ctx, VENC_RC_ATTR_S *rc)
 		rc->stH264Vbr.fr32DstFrameRate = fps;
 		rc->stH264Vbr.u32MaxBitRate = kbps;
 	}
+}
+
+/* FRAME_SKIP_MODE BUF_LIMIT: the vendor RC codes a skipped P picture while
+ * its leaky bucket (bits over the per-frame target, starting at 0.4 s of
+ * target) exceeds the threshold, so the long-run rate stays under the cap
+ * even when QP is already at its maximum. The threshold follows the vendor
+ * defaults (1.1 s of the cap for H.264, 1.2 s for H.265). */
+static int sve_frame_lost(struct sve_ctx *ctx)
+{
+	u32 bps = READ_ONCE(ctx->bitrate);
+	VENC_FRAMELOST_S fl = {
+		.bFrmLostOpen = ctx->rc_enable && READ_ONCE(ctx->frame_skip) ==
+				V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_BUF_LIMIT,
+		.enFrmLostMode = FRMLOST_PSKIP,
+		.u32EncFrmGaps = 0,	/* no limit on consecutive skips */
+		.u32FrmLostBpsThr = max_t(u32, bps / 10 * (sve_hevc(ctx) ? 12 : 11), 64000),
+	};
+
+	return CVI_VENC_SetFrameLostStrategy(ctx->chn, &fl);
 }
 
 static int sve_rc_param(struct sve_ctx *ctx)
@@ -492,6 +511,8 @@ static int sve_session_start(struct sve_ctx *ctx)
 		ret = sve_jpeg_quality(ctx);
 	} else {
 		ret = sve_rc_param(ctx);
+		if (ret == CVI_SUCCESS)
+			ret = sve_frame_lost(ctx);
 		if (ret == CVI_SUCCESS && !sve_hevc(ctx)) {
 			VENC_H264_ENTROPY_S e = {};
 			u32 mode = ctx->h264_profile == V4L2_MPEG_VIDEO_H264_PROFILE_MAIN ||
@@ -613,6 +634,9 @@ static int sve_encode(struct sve_ctx *ctx, struct vb2_v4l2_buffer *src,
 				sve_rc_attr(ctx, &attr.stRcAttr);
 				ret = CVI_VENC_SetChnAttr(ctx->chn, &attr);
 			}
+			/* The skip threshold follows the bitrate. */
+			if (ret == CVI_SUCCESS)
+				ret = sve_frame_lost(ctx);
 			if (ret != CVI_SUCCESS)
 				dev_warn_ratelimited(sve->dev, "rate control update failed: %#x\n", ret);
 		}
@@ -1150,6 +1174,10 @@ static int sve_s_ctrl(struct v4l2_ctrl *ctrl)
 		WRITE_ONCE(ctx->bitrate, ctrl->val);
 		atomic_set(&ctx->attr_dirty, 1);
 		break;
+	case V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE:
+		WRITE_ONCE(ctx->frame_skip, ctrl->val);
+		atomic_set(&ctx->attr_dirty, 1);
+		break;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		WRITE_ONCE(ctx->gop, ctrl->val);
 		atomic_set(&ctx->attr_dirty, 1);
@@ -1228,6 +1256,10 @@ static int sve_ctrls_init(struct sve_ctx *ctx)
 	ctx->locked[1] = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE,
 					    0, 1, 1, 1);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 65535, 1, 150);
+	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
+			       V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_BUF_LIMIT,
+			       BIT(V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_LEVEL_LIMIT),
+			       V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, 0, 1, 0);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
 	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
