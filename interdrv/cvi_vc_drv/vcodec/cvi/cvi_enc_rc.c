@@ -385,6 +385,8 @@ void cviEncRc_Open(stRcInfo *pRcInfo, EncOpenParam *pEncOP)
 	pRcInfo->rcEnable = pEncOP->rcEnable;
 	pRcInfo->cviRcEn = pEncOP->cviRcEn;
 	pRcInfo->svcEnable = pEncOP->svc_enable;
+	pRcInfo->fwRcRetryFrames = 0;
+	pRcInfo->fwFpsPending = FALSE;
 	if (!pRcInfo->rcEnable) {
 		return;
 	}
@@ -429,6 +431,8 @@ void cviEncRc_Open(stRcInfo *pRcInfo, EncOpenParam *pEncOP)
 	pRcInfo->maxIPicBit = -1;
 	pRcInfo->lastFwTargetBitrate = -1;
 	pRcInfo->lastFwMaxQp = -1;
+	pRcInfo->lastFwIntraQpOffset = pEncOP->bitstreamFormat == STD_HEVC ?
+		pEncOP->EncStdParam.hevcParam.intraQpOffset : 0;
 	// bitrate
 	cviEncRc_SetParam(pRcInfo, pEncOP, E_BITRATE);
 	cviEncRc_SetParam(pRcInfo, pEncOP, E_FRAMERATE);

@@ -71,6 +71,9 @@ typedef struct _stRcInfo_ {
 	int qDelta;
 	int lastFwTargetBitrate;
 	int lastFwMaxQp;
+	int lastFwIntraQpOffset;
+	int fwRcRetryFrames;
+	BOOL fwFpsPending;
 	int picDciLvWindow[AVBR_MAX_BITRATE_WIN];
 	int periodDciLv;
 	int lastPeriodDciLv;

@@ -1051,7 +1051,7 @@ RetCode Wave4VpuEncSetup(CodecInst *instance)
 		    (pOpenParam->userQpMinP << 0) |
 			    (pOpenParam->userQpMaxP << 6) |
 			    (pHevc->maxDeltaQp << 12) |
-			    ((pHevc->intraQpOffset & 0xFFFF) << 18));
+			    ((Uint32)pHevc->intraQpOffset << 18));
 
 	VpuWriteReg(coreIdx, W4_CMD_ENC_RC_BIT_RATIO_LAYER_0_3,
 		    (pHevc->fixedBitRatio[0] << 0) |
@@ -2183,7 +2183,7 @@ RetCode Wave4VpuEncParaChange(EncHandle instance, EncChangeParam *param)
 			VpuWriteReg(coreIdx, W4_CMD_ENC_RC_MIN_MAX_QP,
 				    (param->minQp << 0) | (param->maxQp << 6) |
 					    (param->maxDeltaQp << 12) |
-					    (param->intraQpOffset << 18));
+					    ((Uint32)param->intraQpOffset << 18));
 		}
 
 		if (param->enable_option &
