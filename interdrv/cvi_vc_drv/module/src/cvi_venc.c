@@ -42,6 +42,10 @@
 #define CLK_ENABLE_REG_2_BASE (0x03002008)
 #define VC_FAB_REG_9_BASE (0xb030024)
 
+static bool hevc_live_intra_qp = true;
+module_param(hevc_live_intra_qp, bool, 0444);
+MODULE_PARM_DESC(hevc_live_intra_qp, "Live HEVC AVBR NormalP intra QP delta support");
+
 /* Immutable while loaded: ownership cannot change underneath a bind worker. */
 static bool prealloc_bind_packs = true;
 module_param(prealloc_bind_packs, bool, 0444);
@@ -1985,6 +1989,12 @@ CVI_S32 _cvi_h26x_trans_chn_attr(VENC_CHN_ATTR_S *pInChnAttr,
 		} else if (pstRcAttr->enRcMode == VENC_RC_MODE_H265AVBR) {
 			pOutAttr->u32BitRate =
 				pstRcAttr->stH265AVbr.u32MaxBitRate;
+			if (hevc_live_intra_qp &&
+			    pInChnAttr->stGopAttr.enGopMode == VENC_GOPMODE_NORMALP) {
+				pOutAttr->updateIntraQp = 1;
+				pOutAttr->s32IPQpDelta =
+					pInChnAttr->stGopAttr.stNormalP.s32IPQpDelta;
+			}
 			pOutAttr->u32SrcFrameRate =
 				pstRcAttr->stH265AVbr.u32SrcFrameRate;
 			pOutAttr->fr32DstFrameRate =
@@ -4209,6 +4219,22 @@ CVI_S32 CVI_VENC_SetChnAttr(VENC_CHN VeChn, const VENC_CHN_ATTR_S *pstChnAttr)
 	if (MUTEX_LOCK(&pChnHandle->chnMutex) != 0) {
 		CVI_VENC_ERR("can not lock chnMutex\n");
 		return CVI_FAILURE;
+	}
+	/* A live HEVC AVBR update can change the NormalP offset without
+	 * changing GOP mode. Validate before publishing any part of the update. */
+	if (hevc_live_intra_qp && pstVencAttr->enType == PT_H265 &&
+	    pstRcAttr->enRcMode == VENC_RC_MODE_H265AVBR &&
+	    pstChnAttr->stRcAttr.enRcMode == VENC_RC_MODE_H265AVBR &&
+	    pChnHandle->pChnAttr->stGopAttr.enGopMode == VENC_GOPMODE_NORMALP &&
+	    pstChnAttr->stGopAttr.enGopMode == VENC_GOPMODE_NORMALP) {
+		CVI_S32 delta = pstChnAttr->stGopAttr.stNormalP.s32IPQpDelta;
+
+		if (delta < CVI_H26X_NORMALP_IP_QP_DELTA_MIN ||
+		    delta > CVI_H26X_NORMALP_IP_QP_DELTA_MAX) {
+			MUTEX_UNLOCK(&pChnHandle->chnMutex);
+			return CVI_ERR_VENC_GOP_ATTR;
+		}
+		pChnHandle->pChnAttr->stGopAttr.stNormalP.s32IPQpDelta = delta;
 	}
 	memcpy(pstRcAttr, &pstChnAttr->stRcAttr, sizeof(VENC_RC_ATTR_S));
 	memcpy(pstVencAttr, &pstChnAttr->stVencAttr, sizeof(VENC_ATTR_S));

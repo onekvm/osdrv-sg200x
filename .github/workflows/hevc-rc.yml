@@ -1,0 +1,28 @@
+name: HEVC rate control
+on:
+  pull_request:
+    paths:
+      - 'interdrv/cvi_vc_drv/**'
+      - 'interdrv/include/common/uapi/linux/**'
+      - 'tests/check_hevc_live_rc.py'
+      - '.github/workflows/hevc-rc.yml'
+  push:
+    branches: [sg200x-dev]
+    paths:
+      - 'interdrv/cvi_vc_drv/**'
+      - 'interdrv/include/common/uapi/linux/**'
+      - 'tests/check_hevc_live_rc.py'
+      - '.github/workflows/hevc-rc.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/check_hevc_live_rc.py

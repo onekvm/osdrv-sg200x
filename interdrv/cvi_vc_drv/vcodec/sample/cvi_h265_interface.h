@@ -293,6 +293,8 @@ typedef struct _cviVidChnAttr_ {
 	unsigned int
 		fr32DstFrameRate; /* RW; Range:[0.015625, u32SrcFrmRate]; the target frame rate of the venc channel */
 	unsigned int u32BitRate; /* RW; Range:[2, 409600]; average bitrate */
+	int updateIntraQp;
+	int s32IPQpDelta;
 } cviVidChnAttr;
 
 typedef struct _cviFrameLost_ {

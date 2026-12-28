@@ -1603,7 +1603,7 @@ static int avbrFwMaxQp(EncOpenParam *pEncOP, EncParam *encParam, stRcInfo *pRcIn
 }
 
 /* WAVE4 H.265: one SET_PARAM (W4_CMD_ENC_RC_TARGET_RATE / MIN_MAX_QP).
- * H.264 still uses Coda ENC_SET_BITRATE. Only issue when target or max QP
+ * H.264 still uses Coda ENC_SET_BITRATE. Only issue when target or QP settings
  * actually changed; AVBR isMotionState used to SET_PARAM every rising
  * motion frame and 1080p60 fell to ~30 fps. */
 static void issueFwRcChange(EncHandle handle, EncOpenParam *pEncOP,
@@ -1617,13 +1617,17 @@ static void issueFwRcChange(EncHandle handle, EncOpenParam *pEncOP,
 	BOOL qpChanged = (pRcInfo->lastFwMaxQp < 0) ||
 			 (pRcInfo->lastFwMaxQp != maxQp);
 
+	if (pEncOP->bitstreamFormat == STD_HEVC &&
+	    pRcInfo->lastFwIntraQpOffset != pEncOP->EncStdParam.hevcParam.intraQpOffset)
+		qpChanged = TRUE;
+
 	if (!brChanged && !qpChanged && !fpsChanged)
 		return;
 
 	if (pEncOP->bitstreamFormat == STD_HEVC) {
 		EncChangeParam changeParam;
-		EncHevcParam *param;
-		int intraQpOffsetForce0;
+		EncHevcParam *param = &pEncOP->EncStdParam.hevcParam;
+		RetCode ret;
 
 		osal_memset(&changeParam, 0, sizeof(changeParam));
 		changeParam.changeParaMode = OPT_COMMON;
@@ -1649,26 +1653,33 @@ static void issueFwRcChange(EncHandle handle, EncOpenParam *pEncOP,
 			changeParam.minQp = CLIP3(0, 51, minQp);
 			changeParam.maxDeltaQp =
 				pEncOP->EncStdParam.hevcParam.maxDeltaQp;
-			intraQpOffsetForce0 =
-				(pRcInfo->periodMotionLvRaw > 64) ? 0 : -1;
-			changeParam.intraQpOffset =
-				(intraQpOffsetForce0 == 0) ?
-					      0 :
-					      pEncOP->EncStdParam.hevcParam.intraQpOffset;
+			/* Motion may suppress the usual intra quality boost. Keep
+			 * positive offsets that explicitly limit intra bits. */
+			changeParam.intraQpOffset = param->intraQpOffset;
+			if (pRcInfo->periodMotionLvRaw > 64 &&
+			    (pRcInfo->rcMode != RC_MODE_AVBR || param->intraQpOffset < 0))
+				changeParam.intraQpOffset = 0;
 		}
 		if (pRcInfo->rcMode == RC_MODE_AVBR) {
-			param = &pEncOP->EncStdParam.hevcParam;
-			setInitRcQp(&changeParam, param, pEncOP,
-				    encParam->is_i_period ?
-						  pRcInfo->lastPicQp +
-							  (param->intraQpOffset / 2) :
-						  pRcInfo->lastPicQp);
+			int qp = pRcInfo->lastPicQp;
+
+			if (encParam->is_i_period)
+				qp += param->intraQpOffset / 2;
+			setInitRcQp(&changeParam, param, pEncOP, CLIP3(0, 51, qp));
 		}
 		if (changeParam.enable_option == 0)
 			return;
 		CVI_VC_INFO("WAVE4 SET_PARAM br=%d maxQp=%d fps=%d\n",
 			    newBr, maxQp, fpsChanged);
-		VPU_EncGiveCommand(handle, ENC_SET_PARA_CHANGE, &changeParam);
+		ret = VPU_EncGiveCommand(handle, ENC_SET_PARA_CHANGE, &changeParam);
+		if (ret != RETCODE_SUCCESS) {
+			CVI_VC_ERR("WAVE4 SET_PARAM failed: %d\n", ret);
+			pRcInfo->fwRcRetryFrames = AVBR_MAX_BITRATE_WIN;
+			pRcInfo->fwFpsPending = fpsChanged;
+			return;
+		}
+		pRcInfo->fwFpsPending = FALSE;
+		pRcInfo->lastFwIntraQpOffset = param->intraQpOffset;
 	} else if (pEncOP->bitstreamFormat == STD_AVC) {
 		if (brChanged)
 			VPU_EncGiveCommand(handle, ENC_SET_BITRATE, &newBr);
@@ -1796,11 +1807,19 @@ static void cviPicParamChangeCtrl(EncHandle handle, TestEncConfig *pEncConfig,
 	CVI_VC_TRACE("gopSize = %d, frameIdx = %d\n", pEncOP->gopSize,
 		     frameIdx);
 	if (pRcInfo->rcMode == RC_MODE_AVBR) {
-		// avbr bitrate change period check
-		if (cviEnc_Avbr_PicCtrl(pRcInfo, pEncOP, frameIdx) || pRcInfo->resetCtuLevelRC == 1) {
+		/* A new ceiling is independent of motion. Still pictures may
+		 * otherwise keep the previous target indefinitely. */
+		BOOL capChanged = pEncOP->bitstreamFormat == STD_HEVC &&
+			pRcInfo->rcEnable && pEncOP->bitRate != pRcInfo->maximumBitrate;
+
+		if (cviEnc_Avbr_PicCtrl(pRcInfo, pEncOP, frameIdx) || capChanged ||
+		    pRcInfo->resetCtuLevelRC == 1) {
 			cviEncRc_SetParam(&handle->rcInfo, pEncOP, E_BITRATE);
 			rateChangeCmd = TRUE;
 		}
+		if (pEncOP->bitstreamFormat == STD_HEVC &&
+		    pRcInfo->lastFwIntraQpOffset != pEncOP->EncStdParam.hevcParam.intraQpOffset)
+			rateChangeCmd = TRUE;
 	} else {
 		/* H.264 applies a new bitrate on the next picture, as AVBR does
 		 * every period. Waiting for the GOP start took up to a GOP
@@ -1845,9 +1864,17 @@ static void cviPicParamChangeCtrl(EncHandle handle, TestEncConfig *pEncConfig,
 		}
 	}
 
-	// WAVE4 SET_PARAM / Coda ENC_SET_BITRATE only when target or max QP changed
-	if (rateChangeCmd || (pRcInfo->rcMode == RC_MODE_AVBR &&
-			      pRcInfo->avbrChangeBrEn)) {
+	/* Coalesce failed WAVE4 changes. Retry the newest values, without
+	 * blocking skip control or issuing SET_PARAM on every picture. */
+	if (pRcInfo->fwRcRetryFrames > 0) {
+		pRcInfo->fwFpsPending |= fpsChanged;
+		if (--pRcInfo->fwRcRetryFrames == 0) {
+			rateChangeCmd = TRUE;
+			fpsChanged = pRcInfo->fwFpsPending;
+		}
+	}
+	if (!pRcInfo->fwRcRetryFrames && (rateChangeCmd ||
+	    (pRcInfo->rcMode == RC_MODE_AVBR && pRcInfo->avbrChangeBrEn))) {
 		issueFwRcChange(handle, pEncOP, encParam, pRcInfo, fpsChanged);
 		pRcInfo->avbrChangeBrEn = FALSE;
 	}
@@ -5235,6 +5262,12 @@ static int cviVEncOpSetChnAttr(stTestEncoder *pTestEnc, void *arg)
 	CVI_VC_IF("\n");
 
 	pTestEnc->encOP.bitRate = pChnAttr->u32BitRate;
+	if (pChnAttr->updateIntraQp &&
+	    pTestEnc->encOP.bitstreamFormat == STD_HEVC &&
+	    pTestEnc->encOP.rcMode == RC_MODE_AVBR) {
+		pTestEnc->encConfig.cviEc.s32IPQpDelta = pChnAttr->s32IPQpDelta;
+		pTestEnc->encOP.EncStdParam.hevcParam.intraQpOffset = -pChnAttr->s32IPQpDelta;
+	}
 
 	u32Sec = pChnAttr->fr32DstFrameRate >> 16;
 	u32Frm = pChnAttr->fr32DstFrameRate & 0xFFFF;
